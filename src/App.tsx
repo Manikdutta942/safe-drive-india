@@ -1,20 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ApkModeModal } from './components/ApkModeModal';
 import {
   DrivingHud,
+  formatTimer,
   type HudLiveRefs,
   type HudSnapshot,
   type TouchInputHandlers,
 } from './components/DrivingHud';
-import { ApkModeModal } from './components/ApkModeModal';
 import { GarageModal } from './components/GarageModal';
 import { IndiaMapModal } from './components/IndiaMapModal';
-import { AwarenessModal, PauseModal, ReportCardModal } from './components/Overlays';
+import {
+  AwarenessModal,
+  PauseModal,
+  ReportCardModal,
+  SeatbeltModal,
+  SteeringSettingsModal,
+} from './components/Overlays';
 import { TitleScreen } from './components/TitleScreen';
 import { ProceduralAudioEngine } from './game/audio';
-import { getCarById, getLocationById } from './game/catalog';
+import { MISSIONS, getCarById, getMissionById } from './game/catalog';
 import { RoadCanvasRenderer } from './game/renderer';
 import {
+  OVERSPEED_GRACE_SEC,
   buildReportCard,
+  computeProjectedStars,
   createSimulationState,
   stepSimulation,
 } from './game/simulation';
@@ -23,12 +32,16 @@ import type {
   CarId,
   GameScreenState,
   InputState,
-  LocationId,
+  MissionId,
   ReportCardSummary,
   SimulationState,
+  SteeringMode,
 } from './game/types';
+import { useTiltSteering } from './hooks/useTiltSteering';
 
 const BADGE_STORAGE_KEY = 'safe_drive_india_5star_count';
+const MISSION_UNLOCK_KEY = 'safe_drive_india_unlocked_mission';
+const STEERING_MODE_KEY = 'safe_drive_india_steering_mode';
 
 function readBadgeCount(): number {
   try {
@@ -39,15 +52,46 @@ function readBadgeCount(): number {
   }
 }
 
+function readUnlockedMissionNumber(): number {
+  try {
+    const raw = window.localStorage.getItem(MISSION_UNLOCK_KEY);
+    const val = raw ? parseInt(raw, 10) : 1;
+    if (val >= 1 && val <= 4) return val;
+    return 1;
+  } catch {
+    return 1;
+  }
+}
+
+function readSteeringMode(): SteeringMode {
+  try {
+    const raw = window.localStorage.getItem(STEERING_MODE_KEY);
+    return raw === 'tilt' ? 'tilt' : 'buttons';
+  } catch {
+    return 'buttons';
+  }
+}
+
 function makeHudSnapshot(sim: SimulationState): HudSnapshot {
+  const ambulanceApproaching = sim.entities.some(
+    (e) => e.kind === 'ambulance' && !e.giveWayAwarded && e.y > -80 && e.y < 860
+  );
   return {
     speedKmh: sim.speedKmh,
+    activeSpeedLimitKmh: sim.activeSpeedLimitKmh,
+    isOverspeeding: sim.isOverspeeding,
+    overspeedGraceRemainingSec: Math.max(0, OVERSPEED_GRACE_SEC - sim.overspeedGraceTimer),
     safetyScore: sim.safetyScore,
+    projectedStars: computeProjectedStars(sim.safetyScore),
     distanceKm: sim.distanceKm,
-    targetDistanceKm: sim.location.targetDistanceKm,
+    targetDistanceKm: sim.mission.targetDistanceKm,
+    timeRemainingSec: sim.timeRemainingSec,
     headlightsOn: sim.headlightsOn,
-    requiresHeadlights: sim.location.requiresHeadlights,
-    locationName: sim.location.name,
+    requiresHeadlights: sim.mission.requiresHeadlights,
+    indicatorSide: sim.indicatorSide,
+    ambulanceApproaching,
+    missionNumber: sim.mission.number,
+    missionName: sim.mission.name,
     carName: sim.car.name,
     activeZone: sim.activeZone,
     activeSignalState: sim.activeSignalState,
@@ -57,10 +101,16 @@ function makeHudSnapshot(sim: SimulationState): HudSnapshot {
 
 export default function App() {
   const [selectedCarId, setSelectedCarId] = useState<CarId>('desi-hatch');
-  const [selectedLocationId, setSelectedLocationId] = useState<LocationId>('kolkata');
+  const [selectedMissionId, setSelectedMissionId] = useState<MissionId>('mission-1');
+  const [unlockedMissionNumber, setUnlockedMissionNumber] = useState<number>(() =>
+    readUnlockedMissionNumber()
+  );
+  const [steeringMode, setSteeringMode] = useState<SteeringMode>(() => readSteeringMode());
+
   const [screenState, setScreenState] = useState<GameScreenState>('title');
   const [showGarage, setShowGarage] = useState(false);
   const [showMap, setShowMap] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [showApkMode, setShowApkMode] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [bestFiveStarCount, setBestFiveStarCount] = useState<number>(() => readBadgeCount());
@@ -68,41 +118,61 @@ export default function App() {
   const [reportCard, setReportCard] = useState<ReportCardSummary | null>(null);
 
   const selectedCar = getCarById(selectedCarId);
-  const selectedLocation = getLocationById(selectedLocationId);
+  const selectedMission = getMissionById(selectedMissionId);
 
   const [hud, setHud] = useState<HudSnapshot>(() =>
-    makeHudSnapshot(createSimulationState(selectedCar, selectedLocation))
+    makeHudSnapshot(createSimulationState(selectedCar, selectedMission))
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const simRef = useRef<SimulationState>(createSimulationState(selectedCar, selectedLocation));
+  const simRef = useRef<SimulationState>(createSimulationState(selectedCar, selectedMission));
   const rendererRef = useRef<RoadCanvasRenderer>(new RoadCanvasRenderer());
   const audioRef = useRef<ProceduralAudioEngine>(new ProceduralAudioEngine());
   const screenStateRef = useRef<GameScreenState>(screenState);
   const modalOpenRef = useRef<boolean>(false);
+  const unlockedMissionRef = useRef<number>(unlockedMissionNumber);
 
   const heldKeysRef = useRef<Set<string>>(new Set());
   const touchHoldRef = useRef({ left: false, right: false, up: false, down: false });
   const hornQueuedRef = useRef(false);
   const headlightsQueuedRef = useRef(false);
+  const leftIndicatorQueuedRef = useRef(false);
+  const rightIndicatorQueuedRef = useRef(false);
+
   const speedElRef = useRef<HTMLSpanElement | null>(null);
   const distanceTextElRef = useRef<HTMLSpanElement | null>(null);
   const distanceBarElRef = useRef<HTMLDivElement | null>(null);
+  const timerElRef = useRef<HTMLSpanElement | null>(null);
+  const graceElRef = useRef<HTMLSpanElement | null>(null);
   const lastDiscreteHudKeyRef = useRef<string>('');
+
+  const {
+    tiltSupported,
+    permissionRequired: tiltPermissionRequired,
+    calibrated: tiltCalibrated,
+    analogSteerRef,
+    calibrateAndEnableTilt,
+  } = useTiltSteering({
+    active: screenState === 'playing',
+    steeringMode,
+  });
 
   const liveHudRefs: HudLiveRefs = {
     speedEl: speedElRef,
     distanceTextEl: distanceTextElRef,
     distanceBarEl: distanceBarElRef,
+    timerEl: timerElRef,
+    graceEl: graceElRef,
   };
 
   screenStateRef.current = screenState;
-  modalOpenRef.current = showGarage || showMap || showApkMode;
+  unlockedMissionRef.current = unlockedMissionNumber;
+  modalOpenRef.current = showGarage || showMap || showSettings || showApkMode;
 
-  // Sync body[data-state] for observability & state hygiene
+  // Sync body[data-state] for clean state observability
   useEffect(() => {
     const bodyState =
-      screenState === 'awareness' ? 'paused' : screenState;
+      screenState === 'awareness' || screenState === 'seatbelt' ? 'paused' : screenState;
     document.body.dataset.state = bodyState;
   }, [screenState]);
 
@@ -111,35 +181,67 @@ export default function App() {
     touchHoldRef.current = { left: false, right: false, up: false, down: false };
     hornQueuedRef.current = false;
     headlightsQueuedRef.current = false;
+    leftIndicatorQueuedRef.current = false;
+    rightIndicatorQueuedRef.current = false;
+  }, []);
+
+  const handleSelectSteeringMode = useCallback((mode: SteeringMode) => {
+    setSteeringMode(mode);
+    try {
+      window.localStorage.setItem(STEERING_MODE_KEY, mode);
+    } catch {
+      // ignore
+    }
   }, []);
 
   const startDrive = useCallback(
-    (carIdOverride?: CarId, locIdOverride?: LocationId, fromUserGesture = true) => {
-      const car = getCarById(carIdOverride ?? selectedCarId);
-      const loc = getLocationById(locIdOverride ?? selectedLocationId);
+    (opts?: {
+      carId?: CarId;
+      missionId?: MissionId;
+      skipSeatbelt?: boolean;
+      fromUserGesture?: boolean;
+    }) => {
+      const car = getCarById(opts?.carId ?? selectedCarId);
+      const mission = getMissionById(opts?.missionId ?? selectedMissionId);
+      const skipSeatbelt = opts?.skipSeatbelt ?? false;
+      const fromUserGesture = opts?.fromUserGesture ?? true;
 
       if (fromUserGesture) {
         audioRef.current.unlock();
       }
       clearInputs();
 
-      const freshSim = createSimulationState(car, loc);
+      const freshSim = createSimulationState(car, mission);
       simRef.current = freshSim;
-      screenStateRef.current = 'playing';
+      const nextScreen: GameScreenState = skipSeatbelt ? 'playing' : 'seatbelt';
+      screenStateRef.current = nextScreen;
       setAwarenessTip(null);
       setReportCard(null);
       setShowGarage(false);
       setShowMap(false);
+      setShowSettings(false);
       setHud(makeHudSnapshot(freshSim));
-      setScreenState('playing');
-      document.body.dataset.state = 'playing';
+      setScreenState(nextScreen);
+      document.body.dataset.state = nextScreen === 'seatbelt' ? 'paused' : 'playing';
 
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
     },
-    [clearInputs, selectedCarId, selectedLocationId]
+    [clearInputs, selectedCarId, selectedMissionId]
   );
+
+  const handleFastenSeatbelt = useCallback(() => {
+    audioRef.current.unlock();
+    audioRef.current.playEvents([{ type: 'seatbelt' }]);
+    clearInputs();
+    screenStateRef.current = 'playing';
+    setScreenState('playing');
+    document.body.dataset.state = 'playing';
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }, [clearInputs]);
 
   const handleToggleMute = useCallback(() => {
     audioRef.current.unlock();
@@ -175,19 +277,18 @@ export default function App() {
     clearInputs();
     const previewSim = createSimulationState(
       getCarById(selectedCarId),
-      getLocationById(selectedLocationId)
+      getMissionById(selectedMissionId)
     );
     previewSim.headlightsOn = true;
     simRef.current = previewSim;
     setAwarenessTip(null);
     setReportCard(null);
     setScreenState('title');
-  }, [clearInputs, selectedCarId, selectedLocationId]);
+  }, [clearInputs, selectedCarId, selectedMissionId]);
 
-  // Keep title background road preview synced when switching car or city
-  const updateTitlePreview = useCallback((carId: CarId, locId: LocationId) => {
+  const updateTitlePreview = useCallback((carId: CarId, missionId: MissionId) => {
     if (screenStateRef.current === 'title') {
-      const previewSim = createSimulationState(getCarById(carId), getLocationById(locId));
+      const previewSim = createSimulationState(getCarById(carId), getMissionById(missionId));
       previewSim.headlightsOn = true;
       simRef.current = previewSim;
     }
@@ -197,7 +298,7 @@ export default function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('autostart') === '1') {
-      startDrive(undefined, undefined, false);
+      startDrive({ skipSeatbelt: true, fromUserGesture: false });
     } else {
       simRef.current.headlightsOn = true;
     }
@@ -221,6 +322,13 @@ export default function App() {
       if (screenStateRef.current === 'title') {
         if (!modalOpenRef.current && (code === 'Enter' || code === 'Space') && !e.repeat) {
           startDrive();
+        }
+        return;
+      }
+
+      if (screenStateRef.current === 'seatbelt') {
+        if ((code === 'Enter' || code === 'Space') && !e.repeat) {
+          handleFastenSeatbelt();
         }
         return;
       }
@@ -255,6 +363,12 @@ export default function App() {
       if (code === 'KeyH' && !e.repeat) {
         headlightsQueuedRef.current = true;
       }
+      if (code === 'KeyQ' && !e.repeat) {
+        leftIndicatorQueuedRef.current = true;
+      }
+      if (code === 'KeyE' && !e.repeat) {
+        rightIndicatorQueuedRef.current = true;
+      }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -276,7 +390,14 @@ export default function App() {
       window.removeEventListener('blur', onFocusLoss);
       document.removeEventListener('visibilitychange', onFocusLoss);
     };
-  }, [clearInputs, handleDismissAwareness, handlePause, handleToggleMute, startDrive]);
+  }, [
+    clearInputs,
+    handleDismissAwareness,
+    handleFastenSeatbelt,
+    handlePause,
+    handleToggleMute,
+    startDrive,
+  ]);
 
   // Mount Canvas + 60 FPS requestAnimationFrame Loop once
   useEffect(() => {
@@ -320,7 +441,6 @@ export default function App() {
       let shouldRender = true;
 
       if (currentScreen === 'title') {
-        // Gentle ambient world scroll on Title screen
         sim.worldScrollPx += 140 * rawDt;
         sim.curveOffsetPhase += 0.6 * rawDt;
         audio.updateEngine(0, false);
@@ -332,11 +452,16 @@ export default function App() {
           down: held.has('ArrowDown') || held.has('KeyS') || touch.down,
           left: held.has('ArrowLeft') || held.has('KeyA') || touch.left,
           right: held.has('ArrowRight') || held.has('KeyD') || touch.right,
+          tiltSteer: analogSteerRef.current,
           hornJustPressed: hornQueuedRef.current,
           headlightsJustToggled: headlightsQueuedRef.current,
+          leftIndicatorToggled: leftIndicatorQueuedRef.current,
+          rightIndicatorToggled: rightIndicatorQueuedRef.current,
         };
         hornQueuedRef.current = false;
         headlightsQueuedRef.current = false;
+        leftIndicatorQueuedRef.current = false;
+        rightIndicatorQueuedRef.current = false;
         isBraking = input.down;
 
         stepSimulation(sim, input, rawDt);
@@ -354,7 +479,19 @@ export default function App() {
         } else if (sim.finished) {
           audio.silenceEngine();
           clearInputs();
-          const summary = buildReportCard(sim);
+          const summary = buildReportCard(sim, unlockedMissionRef.current);
+          if (summary.unlockedMissionNumber) {
+            const nextNum = summary.unlockedMissionNumber;
+            setUnlockedMissionNumber((prev) => {
+              const updated = nextNum > prev ? nextNum : prev;
+              try {
+                window.localStorage.setItem(MISSION_UNLOCK_KEY, String(updated));
+              } catch {
+                // ignore
+              }
+              return updated;
+            });
+          }
           if (summary.fiveStarBadge) {
             setBestFiveStarCount((prev) => {
               const next = prev + 1;
@@ -370,27 +507,37 @@ export default function App() {
           setReportCard(summary);
           setScreenState('gameover');
         } else {
-          // Mutate high-frequency speed & distance DOM elements directly (0 React re-renders)
+          // Mutate high-frequency DOM elements directly (0 React re-renders)
           if (speedElRef.current) {
             speedElRef.current.textContent = String(Math.round(sim.speedKmh));
           }
           if (distanceTextElRef.current) {
-            distanceTextElRef.current.textContent = `${sim.distanceKm.toFixed(2)} / ${sim.location.targetDistanceKm.toFixed(1)} km`;
+            distanceTextElRef.current.textContent = `${sim.distanceKm.toFixed(2)} / ${sim.mission.targetDistanceKm.toFixed(1)} km`;
           }
           if (distanceBarElRef.current) {
             const pct = Math.max(
               0,
-              Math.min(100, (sim.distanceKm / Math.max(0.1, sim.location.targetDistanceKm)) * 100)
+              Math.min(100, (sim.distanceKm / Math.max(0.1, sim.mission.targetDistanceKm)) * 100)
             );
             distanceBarElRef.current.style.width = `${pct.toFixed(1)}%`;
           }
+          if (timerElRef.current) {
+            timerElRef.current.textContent = formatTimer(sim.timeRemainingSec);
+          }
+          if (graceElRef.current && sim.isOverspeeding) {
+            const rem = Math.max(0, OVERSPEED_GRACE_SEC - sim.overspeedGraceTimer);
+            graceElRef.current.textContent = `${rem.toFixed(1)}s`;
+          }
 
-          // Only trigger React HUD state update when discrete state changes
-          const discreteKey = `${Math.round(sim.safetyScore)}|${sim.headlightsOn}|${sim.activeZone}|${sim.activeSignalState}|${sim.tasks
-            .map((t) => `${t.current}:${t.completed}:${t.failed}`)
+          const ambulanceNow = sim.entities.some(
+            (e) => e.kind === 'ambulance' && !e.giveWayAwarded && e.y > -80 && e.y < 860
+          );
+          const discreteKey = `${Math.round(sim.safetyScore)}|${sim.headlightsOn}|${sim.isOverspeeding}|${sim.activeSpeedLimitKmh}|${sim.indicatorSide}|${ambulanceNow}|${sim.activeZone}|${sim.activeSignalState}|${sim.tasks
+            .map((t) => `${t.completed}:${t.failed}`)
             .join(',')}`;
+
           hudSyncAccum += rawDt;
-          if (discreteKey !== lastDiscreteHudKeyRef.current && hudSyncAccum >= 0.1) {
+          if (discreteKey !== lastDiscreteHudKeyRef.current && hudSyncAccum >= 0.08) {
             hudSyncAccum = 0;
             lastDiscreteHudKeyRef.current = discreteKey;
             setHud(makeHudSnapshot(sim));
@@ -398,7 +545,6 @@ export default function App() {
         }
       } else {
         audio.updateEngine(0, false);
-        // Frozen state (paused / awareness / gameover): only render once on transition or resize
         shouldRender =
           lastRenderedScreen !== currentScreen ||
           lastCanvasW !== canvas.width ||
@@ -430,7 +576,7 @@ export default function App() {
       ro.disconnect();
       audio.dispose();
     };
-  }, [clearInputs]);
+  }, [analogSteerRef, clearInputs]);
 
   const touchHandlers: TouchInputHandlers = {
     onSteerLeft: (pressed) => {
@@ -452,11 +598,16 @@ export default function App() {
     onToggleHeadlights: () => {
       headlightsQueuedRef.current = true;
     },
+    onIndicatorLeft: () => {
+      leftIndicatorQueuedRef.current = true;
+    },
+    onIndicatorRight: () => {
+      rightIndicatorQueuedRef.current = true;
+    },
   };
 
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#0B0F17]">
-      {/* Dedicated Full-Viewport Game Canvas */}
       <canvas
         ref={canvasRef}
         data-testid="game-canvas"
@@ -464,14 +615,16 @@ export default function App() {
         aria-label="Safe Drive India 2D road simulation canvas"
       />
 
-      {/* Title Screen */}
       {screenState === 'title' && (
         <TitleScreen
           selectedCar={selectedCar}
-          selectedLocation={selectedLocation}
+          selectedMission={selectedMission}
+          unlockedMissionNumber={unlockedMissionNumber}
+          steeringMode={steeringMode}
           bestFiveStarCount={bestFiveStarCount}
           isMuted={isMuted}
           onToggleMute={handleToggleMute}
+          onOpenSettings={() => setShowSettings(true)}
           onStartDrive={() => startDrive()}
           onOpenGarage={() => setShowGarage(true)}
           onOpenMap={() => setShowMap(true)}
@@ -479,36 +632,42 @@ export default function App() {
         />
       )}
 
-      {/* Live Driving HUD */}
       {(screenState === 'playing' || screenState === 'paused' || screenState === 'awareness') && (
         <DrivingHud
           hud={hud}
           liveRefs={liveHudRefs}
+          steeringMode={steeringMode}
+          tiltSupported={tiltSupported}
+          tiltPermissionRequired={tiltPermissionRequired}
+          tiltCalibrated={tiltCalibrated}
           isMuted={isMuted}
           onToggleMute={handleToggleMute}
+          onOpenSettings={() => setShowSettings(true)}
+          onEnableTilt={() => {
+            void calibrateAndEnableTilt();
+          }}
           onPause={handlePause}
           touch={touchHandlers}
         />
       )}
 
-      {/* Garage Modal */}
       {showGarage && (
         <GarageModal
           selectedCarId={selectedCarId}
           onSelectCar={(id) => {
             setSelectedCarId(id);
-            updateTitlePreview(id, selectedLocationId);
+            updateTitlePreview(id, selectedMissionId);
           }}
           onClose={() => setShowGarage(false)}
         />
       )}
 
-      {/* Interactive India Route Map Modal */}
       {showMap && (
         <IndiaMapModal
-          selectedLocationId={selectedLocationId}
-          onSelectLocation={(id) => {
-            setSelectedLocationId(id);
+          selectedMissionId={selectedMissionId}
+          unlockedMissionNumber={unlockedMissionNumber}
+          onSelectMission={(id) => {
+            setSelectedMissionId(id);
             updateTitlePreview(selectedCarId, id);
           }}
           onStartDrive={() => startDrive()}
@@ -516,35 +675,64 @@ export default function App() {
         />
       )}
 
-      {/* Android App & APK Mode Modal */}
+      {showSettings && (
+        <SteeringSettingsModal
+          steeringMode={steeringMode}
+          tiltSupported={tiltSupported}
+          tiltPermissionRequired={tiltPermissionRequired}
+          tiltCalibrated={tiltCalibrated}
+          onSelectMode={handleSelectSteeringMode}
+          onEnableTilt={() => {
+            void calibrateAndEnableTilt();
+          }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
       {showApkMode && <ApkModeModal onClose={() => setShowApkMode(false)} />}
 
-      {/* Instant Road Safety Awareness Pop-up */}
+      {screenState === 'seatbelt' && (
+        <SeatbeltModal
+          carName={selectedCar.name}
+          mission={selectedMission}
+          onFastenSeatbelt={handleFastenSeatbelt}
+          onCancel={handleBackToMenu}
+        />
+      )}
+
       {screenState === 'awareness' && awarenessTip && (
         <AwarenessModal tip={awarenessTip} onDismiss={handleDismissAwareness} />
       )}
 
-      {/* Pause Modal */}
       {screenState === 'paused' && (
         <PauseModal
-          locationName={selectedLocation.name}
+          missionName={selectedMission.name}
           carName={selectedCar.name}
+          steeringMode={steeringMode}
+          onOpenSettings={() => setShowSettings(true)}
           onResume={handlePause}
           onRestart={() => startDrive()}
           onBackToMenu={handleBackToMenu}
         />
       )}
 
-      {/* End-of-Trip Driver Report Card */}
       {screenState === 'gameover' && reportCard && (
         <ReportCardModal
           report={reportCard}
+          currentMissionNumber={selectedMission.number}
           onDriveAgain={() => startDrive()}
+          onStartNextMission={() => {
+            const nextMission = MISSIONS.find((m) => m.number === selectedMission.number + 1);
+            if (nextMission) {
+              setSelectedMissionId(nextMission.id);
+              startDrive({ missionId: nextMission.id });
+            }
+          }}
           onChangeCar={() => {
             handleBackToMenu();
             setShowGarage(true);
           }}
-          onChangeCity={() => {
+          onChangeMission={() => {
             handleBackToMenu();
             setShowMap(true);
           }}

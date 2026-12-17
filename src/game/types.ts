@@ -1,4 +1,10 @@
-export type GameScreenState = 'title' | 'playing' | 'paused' | 'awareness' | 'gameover';
+export type GameScreenState =
+  | 'title'
+  | 'seatbelt'
+  | 'playing'
+  | 'paused'
+  | 'awareness'
+  | 'gameover';
 
 export type CarId =
   | 'desi-hatch'
@@ -8,7 +14,9 @@ export type CarId =
   | 'luxury-sedan'
   | 'hyper-supercar';
 
-export type LocationId = 'kolkata' | 'expressway' | 'mumbai' | 'darjeeling';
+export type MissionId = 'mission-1' | 'mission-2' | 'mission-3' | 'mission-4';
+
+export type SteeringMode = 'buttons' | 'tilt';
 
 export interface CarSpec {
   id: CarId;
@@ -19,34 +27,39 @@ export interface CarSpec {
   accentColor: string;
   roofColor: string;
   stats: {
-    speed: number; // 0-100
-    braking: number; // 0-100
-    handling: number; // 0-100
-    suspension: number; // 0-100
+    speed: number;
+    braking: number;
+    handling: number;
+    suspension: number;
   };
   physics: {
     maxSpeedKmh: number;
-    acceleration: number; // km/h per sec
-    brakingDecel: number; // km/h per sec
-    steerSpeed: number; // px per sec lateral
-    potholeDamageFactor: number; // lower = better suspension
+    acceleration: number;
+    brakingDecel: number;
+    steerSpeed: number;
+    potholeDamageFactor: number;
     width: number;
     height: number;
   };
 }
 
-export interface LocationSpec {
-  id: LocationId;
+export interface MissionSpec {
+  id: MissionId;
+  number: number;
   name: string;
+  highwayLabel: string;
   region: string;
   description: string;
-  lanes: number;
+  playerLanes: number;
+  oncomingLanes: number;
   targetDistanceKm: number;
+  timeLimitSec: number;
+  minSafetyScoreToUnlock: number;
   weather: 'clear' | 'monsoon' | 'fog';
   requiresHeadlights: boolean;
   brakingMultiplier: number;
-  speedLimitKmh: number;
-  mapCoords: { x: number; y: number }; // normalized 0-100 on India SVG map
+  defaultSpeedLimitKmh: number;
+  mapCoords: { x: number; y: number };
   roadTint: string;
   shoulderTint: string;
   features: string[];
@@ -59,6 +72,9 @@ export interface LocationSpec {
     trafficSignal: number;
     schoolZone: number;
     hospitalZone: number;
+    cityZone: number;
+    highwayZone: number;
+    ambulance: number;
   };
 }
 
@@ -67,8 +83,8 @@ export type HazardKind =
   | 'traffic_taxi'
   | 'traffic_truck'
   | 'traffic_auto'
+  | 'ambulance'
   | 'wrong_side_bike'
-  | 'wrong_side_auto'
   | 'drunk_pedestrian'
   | 'stray_cow'
   | 'stray_dog'
@@ -78,32 +94,43 @@ export type HazardKind =
 export interface WorldEntity {
   id: number;
   kind: HazardKind;
-  x: number; // offset from road center in px
-  y: number; // screen y or relative distance along road (px from top of canvas)
+  x: number;
+  y: number;
   width: number;
   height: number;
-  lane: number;
-  speedKmh: number; // forward speed (positive = same direction, negative = oncoming)
-  vx: number; // lateral velocity px/s
+  lane: number; // global lane index (0 .. playerLanes-1 = player side, playerLanes .. total-1 = oncoming side)
+  isOncomingSide: boolean;
+  speedKmh: number;
+  baseSpeedKmh: number;
+  vx: number;
   wobblePhase: number;
   alertedByHorn: boolean;
   passedAwarded: boolean;
   hitTriggered: boolean;
+  giveWayAwarded: boolean;
+  indicatorSide: 'left' | 'right' | null;
   color: string;
-  label?: string;
 }
 
-export type RoadZoneKind = 'school' | 'hospital' | 'signal' | 'curve_warning';
+export type RoadZoneKind =
+  | 'school'
+  | 'hospital'
+  | 'city'
+  | 'rain_fog'
+  | 'highway'
+  | 'signal';
 
 export interface RoadZone {
   id: number;
   kind: RoadZoneKind;
-  y: number; // top edge on screen
+  y: number;
   height: number;
+  speedLimitKmh: number;
   signalState: 'green' | 'yellow' | 'red';
   signalTimer: number;
   triggeredViolation: boolean;
   clearedAwarded: boolean;
+  limitApplied: boolean;
 }
 
 export interface FloatingCallout {
@@ -153,22 +180,46 @@ export interface InputState {
   down: boolean;
   left: boolean;
   right: boolean;
+  tiltSteer: number; // -1 to +1 continuous analog tilt input
   hornJustPressed: boolean;
   headlightsJustToggled: boolean;
+  leftIndicatorToggled: boolean;
+  rightIndicatorToggled: boolean;
 }
+
+export type SoundEvent =
+  | { type: 'horn' }
+  | { type: 'thud' }
+  | { type: 'crash' }
+  | { type: 'brake_screech' }
+  | { type: 'chime' }
+  | { type: 'alert_ack' }
+  | { type: 'speed_warn' }
+  | { type: 'seatbelt' };
 
 export interface SimulationState {
   car: CarSpec;
-  location: LocationSpec;
+  mission: MissionSpec;
   roadWidth: number;
+  dividerWidth: number;
   laneWidth: number;
-  playerX: number; // offset from road center (px)
-  playerY: number; // fixed screen Y (fraction or px)
-  playerSteerAngle: number; // visual angle in radians
+  totalLanes: number;
+  playerX: number;
+  playerY: number;
+  playerLaneIndex: number;
+  playerSteerAngle: number;
   speedKmh: number;
+  activeSpeedLimitKmh: number;
+  overspeedGraceTimer: number; // counts up 0 -> 3.0s while overspeeding
+  overspeedBeepCooldown: number;
+  isOverspeeding: boolean;
   distanceKm: number;
-  safetyScore: number; // 0-100
+  timeRemainingSec: number;
+  safetyScore: number;
   headlightsOn: boolean;
+  indicatorSide: 'left' | 'right' | null;
+  indicatorTimer: number;
+  indicatorBlinkPhase: number;
   hornActiveTimer: number;
   hornCooldown: number;
   headlightWarningTimer: number;
@@ -187,37 +238,36 @@ export interface SimulationState {
   hornAlertsCount: number;
   ruleViolationsCount: number;
   safePassesCount: number;
+  indicatorBonusesCount: number;
+  ambulanceBonusesCount: number;
   violations: ViolationRecord[];
   pendingAwareness: AwarenessTip | null;
   tasks: SafetyTask[];
   finished: boolean;
-  finishReason: 'completed' | 'failed' | null;
+  finishReason: 'completed' | 'failed_score' | 'failed_timeout' | null;
   activeZone: RoadZoneKind | null;
   activeSignalState: 'green' | 'yellow' | 'red' | null;
-  zoneSpeedGraceTimer: number;
   soundEvents: SoundEvent[];
 }
-
-export type SoundEvent =
-  | { type: 'horn' }
-  | { type: 'thud' }
-  | { type: 'crash' }
-  | { type: 'brake_screech' }
-  | { type: 'chime' }
-  | { type: 'alert_ack' };
 
 export interface ReportCardSummary {
   stars: number;
   finalScore: number;
   distanceKm: number;
   targetDistanceKm: number;
+  timeRemainingSec: number;
   tasksCompleted: number;
   totalTasks: number;
   fiveStarBadge: boolean;
+  missionPassed: boolean;
+  nextMissionUnlocked: boolean;
+  unlockedMissionNumber: number | null;
   violations: ViolationRecord[];
   safePasses: number;
   hornAlerts: number;
+  indicatorBonuses: number;
+  ambulanceBonuses: number;
   carName: string;
-  locationName: string;
-  finishedReason: 'completed' | 'failed';
+  missionName: string;
+  finishReason: 'completed' | 'failed_score' | 'failed_timeout';
 }

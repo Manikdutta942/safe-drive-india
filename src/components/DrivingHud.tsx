@@ -1,27 +1,39 @@
-import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Circle,
+  Clock,
+  Compass,
   Lightbulb,
   Megaphone,
   Pause,
+  Settings,
+  Siren,
+  Star,
   Volume2,
   VolumeX,
   XCircle,
 } from 'lucide-react';
-import type { RoadZoneKind, SafetyTask } from '../game/types';
+import type { RoadZoneKind, SafetyTask, SteeringMode } from '../game/types';
 
 export interface HudSnapshot {
   speedKmh: number;
+  activeSpeedLimitKmh: number;
+  isOverspeeding: boolean;
+  overspeedGraceRemainingSec: number;
   safetyScore: number;
+  projectedStars: number;
   distanceKm: number;
   targetDistanceKm: number;
+  timeRemainingSec: number;
   headlightsOn: boolean;
   requiresHeadlights: boolean;
-  locationName: string;
+  indicatorSide: 'left' | 'right' | null;
+  ambulanceApproaching: boolean;
+  missionNumber: number;
+  missionName: string;
   carName: string;
   activeZone: RoadZoneKind | null;
   activeSignalState: 'green' | 'yellow' | 'red' | null;
@@ -35,28 +47,51 @@ export interface TouchInputHandlers {
   onBrake: (pressed: boolean) => void;
   onHorn: () => void;
   onToggleHeadlights: () => void;
+  onIndicatorLeft: () => void;
+  onIndicatorRight: () => void;
 }
 
 export interface HudLiveRefs {
   speedEl: React.RefObject<HTMLSpanElement | null>;
   distanceTextEl: React.RefObject<HTMLSpanElement | null>;
   distanceBarEl: React.RefObject<HTMLDivElement | null>;
+  timerEl: React.RefObject<HTMLSpanElement | null>;
+  graceEl: React.RefObject<HTMLSpanElement | null>;
 }
 
 interface DrivingHudProps {
   hud: HudSnapshot;
   liveRefs: HudLiveRefs;
+  steeringMode: SteeringMode;
+  tiltSupported: boolean;
+  tiltPermissionRequired: boolean;
+  tiltCalibrated: boolean;
   isMuted: boolean;
   onToggleMute: () => void;
+  onOpenSettings: () => void;
+  onEnableTilt: () => void;
   onPause: () => void;
   touch: TouchInputHandlers;
+}
+
+export function formatTimer(sec: number): string {
+  const clamped = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function DrivingHud({
   hud,
   liveRefs,
+  steeringMode,
+  tiltSupported,
+  tiltPermissionRequired,
+  tiltCalibrated,
   isMuted,
   onToggleMute,
+  onOpenSettings,
+  onEnableTilt,
   onPause,
   touch,
 }: DrivingHudProps) {
@@ -66,258 +101,412 @@ export function DrivingHud({
     Math.min(100, (hud.distanceKm / Math.max(0.1, hud.targetDistanceKm)) * 100)
   );
 
-  const scoreColor =
-    scorePct >= 75 ? 'bg-emerald-500' : scorePct >= 45 ? 'bg-amber-400' : 'bg-rose-500';
   const scoreTextColor =
-    scorePct >= 75 ? 'text-emerald-400' : scorePct >= 45 ? 'text-amber-400' : 'text-rose-400';
+    scorePct >= 80 ? 'text-emerald-400' : scorePct >= 50 ? 'text-amber-400' : 'text-rose-400';
 
   const zoneAlert = getZoneAlert(hud);
 
-  const [showMobileTasks, setShowMobileTasks] = useState(false);
-  const completedTasksCount = hud.tasks.filter((t) => t.completed).length;
-
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none select-none flex flex-col justify-between p-3 sm:p-5">
-      {/* Top Row */}
-      <div className="flex items-start justify-between gap-2 sm:gap-3">
-        {/* Top-Left: Safety Score, Distance & Active Tasks */}
-        <div className="pointer-events-auto w-44 sm:w-72 bg-[#0B0F17]/90 border border-slate-700/80 rounded-xl p-2.5 sm:p-3 shadow-lg">
-          {/* Safety Score */}
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Safety
-            </span>
-            <span
-              data-testid="hud-safety-score"
-              className={`font-mono-tabular text-base sm:text-lg font-bold ${scoreTextColor}`}
-            >
-              {scorePct}%
-            </span>
-          </div>
-          <div className="mt-1 h-1.5 sm:h-2 w-full bg-slate-800 rounded-full overflow-hidden">
-            <div
-              className={`h-full ${scoreColor}`}
-              style={{ width: `${scorePct}%` }}
-            />
-          </div>
-
-          {/* Distance Progress */}
-          <div className="mt-2 sm:mt-2.5 flex items-baseline justify-between gap-2">
-            <span className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Dist
-            </span>
-            <span
-              ref={liveRefs.distanceTextEl}
-              className="font-mono-tabular text-[11px] sm:text-xs font-semibold text-slate-200"
-            >
-              {hud.distanceKm.toFixed(2)} / {hud.targetDistanceKm.toFixed(1)} km
-            </span>
-          </div>
-          <div className="mt-1 h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
-            <div
-              ref={liveRefs.distanceBarEl}
-              className="h-full bg-sky-400"
-              style={{ width: `${distPct}%` }}
-            />
-          </div>
-
-          {/* Mobile compact Tasks toggle */}
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              setShowMobileTasks((v) => !v);
-            }}
-            className="sm:hidden mt-2 pt-1.5 border-t border-slate-800 w-full flex items-center justify-between text-[11px] font-semibold text-slate-300 cursor-pointer"
-          >
-            <span>Tasks ({completedTasksCount}/{hud.tasks.length})</span>
-            <span className="text-amber-400">{showMobileTasks ? 'Hide' : 'Show'}</span>
-          </button>
-
-          {/* Compact 3-Task Checklist */}
-          <div
-            className={`${
-              showMobileTasks ? 'block' : 'hidden'
-            } sm:block mt-2 sm:mt-3 pt-2 sm:pt-2.5 border-t border-slate-800 space-y-1.5`}
-          >
-            {hud.tasks.map((task) => (
-              <div key={task.id} className="flex items-start gap-2 text-[11px] leading-tight">
-                {task.completed ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                ) : task.failed ? (
-                  <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                ) : (
-                  <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
-                )}
-                <span
-                  className={
-                    task.completed
-                      ? 'text-emerald-300 font-medium'
-                      : task.failed
-                        ? 'text-rose-300 line-through'
-                        : 'text-slate-300'
-                  }
-                >
-                  {task.id === 'horn_alerts'
-                    ? `Alert pedestrians/animals (${task.current}/${task.target})`
-                    : task.title}
-                </span>
+    <div className="fixed inset-0 z-10 pointer-events-none select-none flex flex-col justify-between p-2.5 sm:p-4">
+      {/* Top Section: Clean Top Bar (Mission, Distance, Timer, Safety Score, Stars + Utility) */}
+      <div className="flex flex-col gap-2">
+        <div className="flex items-start justify-between gap-2">
+          {/* Clean Unified Mission & Telemetry Bar */}
+          <div className="pointer-events-auto flex-1 max-w-3xl bg-[#0B0F17]/92 border border-slate-700/80 rounded-xl px-3 py-2 shadow-lg">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+              {/* Mission Title */}
+              <div className="min-w-0">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-400">
+                  Mission {hud.missionNumber}
+                </div>
+                <div className="font-display text-xs sm:text-sm font-bold text-white truncate max-w-[170px] sm:max-w-[230px]">
+                  {hud.missionName}
+                </div>
               </div>
-            ))}
-          </div>
-        </div>
 
-        {/* Top-Right Utility Controls */}
-        <div className="pointer-events-auto flex items-center gap-2">
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              touch.onToggleHeadlights();
-            }}
-            aria-label={hud.headlightsOn ? 'Turn headlights off (H)' : 'Turn headlights on (H)'}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
-              hud.headlightsOn
-                ? 'bg-amber-400 text-slate-950 border-amber-300'
-                : 'bg-[#0B0F17]/90 text-slate-200 border-slate-700/80 hover:bg-slate-800'
-            }`}
-          >
-            <Lightbulb className="w-4 h-4" />
-            <span className="hidden sm:inline whitespace-nowrap">
-              Lights {hud.headlightsOn ? 'ON' : 'OFF'} [H]
-            </span>
-          </button>
+              {/* Distance */}
+              <div className="min-w-[96px]">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Distance
+                </div>
+                <span
+                  ref={liveRefs.distanceTextEl}
+                  className="block font-mono-tabular text-xs sm:text-sm font-bold text-sky-300"
+                >
+                  {hud.distanceKm.toFixed(2)} / {hud.targetDistanceKm.toFixed(1)} km
+                </span>
+                <div className="mt-1 h-1 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    ref={liveRefs.distanceBarEl}
+                    className="h-full bg-sky-400"
+                    style={{ width: `${distPct}%` }}
+                  />
+                </div>
+              </div>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleMute();
-            }}
-            aria-label={isMuted ? 'Unmute audio (M)' : 'Mute audio (M)'}
-            className="p-2 rounded-lg bg-[#0B0F17]/90 border border-slate-700/80 text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
-          >
-            {isMuted ? (
-              <VolumeX className="w-4 h-4 text-rose-400" />
-            ) : (
-              <Volume2 className="w-4 h-4 text-amber-400" />
-            )}
-          </button>
+              {/* Countdown Timer */}
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Timer
+                </div>
+                <div className="flex items-center gap-1 font-mono-tabular text-xs sm:text-sm font-bold text-white">
+                  <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span ref={liveRefs.timerEl} data-testid="hud-mission-timer">
+                    {formatTimer(hud.timeRemainingSec)}
+                  </span>
+                </div>
+              </div>
 
-          <button
-            type="button"
-            tabIndex={-1}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onPause();
-            }}
-            aria-label="Pause game (P)"
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0B0F17]/90 border border-slate-700/80 text-slate-100 hover:bg-slate-800 text-xs font-semibold transition-colors cursor-pointer"
-          >
-            <Pause className="w-4 h-4" />
-            <span className="hidden sm:inline">Pause [P]</span>
-          </button>
-        </div>
-      </div>
+              {/* Safety Score */}
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Safety
+                </div>
+                <div
+                  data-testid="hud-safety-score"
+                  className={`font-mono-tabular text-xs sm:text-sm font-bold ${scoreTextColor}`}
+                >
+                  {scorePct}%
+                </div>
+              </div>
 
-      {/* Top-Center Zone / Signal Warning Banner */}
-      {zoneAlert && (
-        <div
-          className={`fixed top-3 left-1/2 -translate-x-1/2 z-10 px-4 py-2 rounded-xl border shadow-lg flex items-center gap-2 text-xs sm:text-sm font-display font-bold whitespace-nowrap ${zoneAlert.style}`}
-        >
-          <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{zoneAlert.text}</span>
-        </div>
-      )}
-
-      {/* Bottom Row: Speedometer + Desktop Hints / Mobile Touch Controls */}
-      <div className="flex flex-col gap-2.5">
-        <div className="flex items-end justify-between gap-3">
-          {/* Speedometer */}
-          <div className="pointer-events-auto bg-[#0B0F17]/90 border border-slate-700/80 rounded-xl px-4 py-2.5 shadow-lg">
-            <div className="flex items-baseline gap-1.5">
-              <span
-                ref={liveRefs.speedEl}
-                data-testid="hud-speed"
-                className="font-mono-tabular text-3xl sm:text-4xl font-bold text-white leading-none"
-              >
-                {Math.round(hud.speedKmh)}
-              </span>
-              <span className="text-xs font-semibold text-amber-400">km/h</span>
+              {/* Live Stars */}
+              <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Stars
+                </div>
+                <div
+                  className="flex items-center gap-0.5 mt-0.5"
+                  aria-label={`${hud.projectedStars} of 5 stars`}
+                >
+                  {[1, 2, 3, 4, 5].map((idx) => (
+                    <Star
+                      key={idx}
+                      className={`w-3.5 h-3.5 ${
+                        idx <= hud.projectedStars
+                          ? 'text-amber-400 fill-amber-400'
+                          : 'text-slate-700'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
             </div>
-            <div className="text-[11px] text-slate-400 mt-1 truncate max-w-[165px]">
-              {hud.locationName}
+
+            {/* Compact Desktop Task Pills */}
+            <div className="hidden md:flex items-center gap-4 mt-1.5 pt-1.5 border-t border-slate-800/80 text-[11px]">
+              {hud.tasks.map((task) => (
+                <div key={task.id} className="flex items-center gap-1.5 truncate">
+                  {task.completed ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : task.failed ? (
+                    <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  ) : (
+                    <Circle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  )}
+                  <span
+                    className={
+                      task.completed
+                        ? 'text-emerald-300 font-medium'
+                        : task.failed
+                          ? 'text-rose-300 line-through'
+                          : 'text-slate-300'
+                    }
+                  >
+                    {task.title}
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
 
-          {/* Desktop Quick Control Legend */}
-          <div className="hidden lg:flex items-center gap-3 px-4 py-2 rounded-xl bg-[#0B0F17]/88 border border-slate-800 text-xs text-slate-300">
-            <span>WASD / Arrows Steer &amp; Speed</span>
-            <span className="text-slate-600">·</span>
+          {/* Top-Right Utility Controls */}
+          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               tabIndex={-1}
               onClick={(e) => {
                 e.currentTarget.blur();
-                touch.onHorn();
+                onOpenSettings();
               }}
-              className="pointer-events-auto inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 font-semibold cursor-pointer"
+              aria-label="Steering settings"
+              className="p-2 sm:px-2.5 sm:py-2 rounded-lg bg-[#0B0F17]/92 border border-slate-700/80 text-sky-300 hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
-              <Megaphone className="w-3.5 h-3.5" />
-              <span>Space Horn</span>
+              <Settings className="w-4 h-4" />
+              <span className="hidden lg:inline">
+                {steeringMode === 'tilt' ? 'Tilt' : 'Buttons'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleMute();
+              }}
+              aria-label={isMuted ? 'Unmute audio (M)' : 'Mute audio (M)'}
+              className="p-2 rounded-lg bg-[#0B0F17]/92 border border-slate-700/80 text-slate-100 hover:bg-slate-800 cursor-pointer"
+            >
+              {isMuted ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-amber-400" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onPause();
+              }}
+              aria-label="Pause game (P)"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0B0F17]/92 border border-slate-700/80 text-slate-100 hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+            >
+              <Pause className="w-4 h-4" />
+              <span className="hidden sm:inline">Pause</span>
             </button>
           </div>
         </div>
 
-        {/* Mobile / Touch On-Screen Controls (< lg) */}
-        <div className="flex lg:hidden items-center justify-between gap-2 pointer-events-auto pb-1">
-          {/* Steering Left / Right */}
-          <div className="flex items-center gap-2">
-            <TouchHoldButton
-              label="Steer Left"
-              onHoldChange={touch.onSteerLeft}
-              className="w-14 h-14 rounded-xl bg-[#0B0F17]/92 border border-slate-600 text-white active:bg-amber-500 active:text-slate-950"
+        {/* Center Priority Alert Banner */}
+        <div className="flex justify-center">
+          {hud.ambulanceApproaching ? (
+            <div
+              data-testid="ambulance-banner"
+              className="px-4 py-1.5 rounded-xl border border-rose-400 bg-rose-950/95 text-white shadow-lg flex items-center gap-2 text-xs sm:text-sm font-display font-bold whitespace-nowrap"
             >
-              <ArrowLeft className="w-6 h-6" />
-            </TouchHoldButton>
-            <TouchHoldButton
-              label="Steer Right"
-              onHoldChange={touch.onSteerRight}
-              className="w-14 h-14 rounded-xl bg-[#0B0F17]/92 border border-slate-600 text-white active:bg-amber-500 active:text-slate-950"
-            >
-              <ArrowRight className="w-6 h-6" />
-            </TouchHoldButton>
+              <Siren className="w-4 h-4 text-sky-300 shrink-0" />
+              <span>AMBULANCE APPROACHING · MOVE LANE TO GIVE WAY!</span>
+            </div>
+          ) : (
+            zoneAlert && (
+              <div
+                className={`px-4 py-1.5 rounded-xl border shadow-lg flex items-center gap-2 text-xs sm:text-sm font-display font-bold whitespace-nowrap ${zoneAlert.style}`}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{zoneAlert.text}</span>
+              </div>
+            )
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Section: Speedometer + Speed Limit Sign + HORN / L-R Indicators / HEADLIGHTS / BRAKE + Steering */}
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-end justify-between gap-2.5">
+          {/* Speedometer next to Circular Indian Speed Limit Sign */}
+          <div
+            data-testid="speedometer-card"
+            className={`pointer-events-auto rounded-xl px-3.5 py-2 shadow-lg border ${
+              hud.isOverspeeding
+                ? 'bg-rose-950/95 border-rose-500 animate-pulse'
+                : 'bg-[#0B0F17]/92 border-slate-700/80'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <div>
+                <div className="flex items-baseline gap-1">
+                  <span
+                    ref={liveRefs.speedEl}
+                    data-testid="hud-speed"
+                    className={`font-mono-tabular text-2xl sm:text-3xl font-bold leading-none ${
+                      hud.isOverspeeding ? 'text-rose-200' : 'text-white'
+                    }`}
+                  >
+                    {Math.round(hud.speedKmh)}
+                  </span>
+                  <span
+                    className={`text-[11px] font-semibold ${
+                      hud.isOverspeeding ? 'text-rose-200' : 'text-amber-400'
+                    }`}
+                  >
+                    km/h
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[115px]">
+                  {hud.carName}
+                </div>
+              </div>
+
+              {/* Indian Circular Red & White Speed Limit Sign */}
+              <div
+                data-testid="hud-speed-limit-sign"
+                aria-label={`Speed limit ${hud.activeSpeedLimitKmh} km/h`}
+                className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-white border-[4px] border-red-600 flex flex-col items-center justify-center shadow-md shrink-0"
+              >
+                <span className="font-mono-tabular text-sm sm:text-base font-extrabold text-slate-950 leading-none">
+                  {hud.activeSpeedLimitKmh}
+                </span>
+                <span className="text-[7px] font-bold uppercase text-slate-700 leading-none mt-0.5">
+                  MAX
+                </span>
+              </div>
+            </div>
+
+            {hud.isOverspeeding && (
+              <div
+                data-testid="overspeed-warning"
+                className="mt-1 pt-1 border-t border-rose-500/60 flex items-center justify-between gap-2 text-[10px] font-bold text-rose-100"
+              >
+                <span>SLOW DOWN!</span>
+                <span ref={liveRefs.graceEl} className="font-mono-tabular text-white">
+                  {hud.overspeedGraceRemainingSec.toFixed(1)}s
+                </span>
+              </div>
+            )}
           </div>
 
-          {/* Horn + Brake + Gas */}
-          <div className="flex items-center gap-2">
+          {/* Steering Area: Tilt Mode Panel OR Touch Steering Buttons */}
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {steeringMode === 'tilt' ? (
+              <div
+                data-testid="tilt-control-panel"
+                className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#0B0F17]/92 border border-slate-700/80"
+              >
+                <Compass className="w-4 h-4 text-sky-400 shrink-0" />
+                <div className="text-[11px] leading-tight">
+                  <div className="font-bold text-white">
+                    {tiltSupported ? 'Tilt Steer' : 'Tilt (Keys Active)'}
+                  </div>
+                  <div className="text-slate-400">
+                    {tiltPermissionRequired
+                      ? 'Tap Enable Tilt'
+                      : tiltCalibrated
+                        ? 'Gyro Calibrated'
+                        : 'Tilt L / R'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="enable-tilt-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onEnableTilt();
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/60 text-sky-200 text-[11px] font-bold cursor-pointer"
+                >
+                  {tiltPermissionRequired ? 'Enable Tilt' : 'Calibrate'}
+                </button>
+              </div>
+            ) : (
+              <div data-testid="touch-buttons-panel" className="flex items-center gap-1.5 sm:hidden">
+                <TouchHoldButton
+                  label="Steer Left"
+                  onHoldChange={touch.onSteerLeft}
+                  className="w-12 h-12 rounded-xl bg-[#0B0F17]/92 border border-slate-600 text-white active:bg-amber-500 active:text-slate-950"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </TouchHoldButton>
+                <TouchHoldButton
+                  label="Steer Right"
+                  onHoldChange={touch.onSteerRight}
+                  className="w-12 h-12 rounded-xl bg-[#0B0F17]/92 border border-slate-600 text-white active:bg-amber-500 active:text-slate-950"
+                >
+                  <ArrowRight className="w-5 h-5" />
+                </TouchHoldButton>
+              </div>
+            )}
+          </div>
+
+          {/* Primary Bottom Action Bar: HORN, L/R Indicators, HEADLIGHTS, Red BRAKE (+ GAS) */}
+          <div className="pointer-events-auto flex items-center gap-1.5 bg-[#0B0F17]/92 border border-slate-700/80 rounded-xl p-1.5 shadow-lg">
             <button
               type="button"
-              onClick={touch.onHorn}
-              aria-label="Honk horn"
-              className="w-12 h-14 rounded-xl bg-amber-500 active:bg-amber-400 text-slate-950 font-bold text-xs flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+              tabIndex={-1}
+              data-testid="hud-horn-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                touch.onHorn();
+              }}
+              aria-label="Honk horn (Space)"
+              className="px-2.5 sm:px-3 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 active:bg-amber-300 text-slate-950 font-bold text-xs flex items-center gap-1 cursor-pointer"
             >
-              <Megaphone className="w-5 h-5" />
+              <Megaphone className="w-4 h-4" />
               <span>HORN</span>
             </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="indicator-left-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                touch.onIndicatorLeft();
+              }}
+              aria-label="Left indicator (Q)"
+              className={`px-2.5 py-2.5 rounded-lg border font-bold text-xs flex items-center gap-1 cursor-pointer ${
+                hud.indicatorSide === 'left'
+                  ? 'bg-amber-400 text-slate-950 border-amber-300 animate-pulse'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
+              }`}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>L</span>
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="indicator-right-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                touch.onIndicatorRight();
+              }}
+              aria-label="Right indicator (E)"
+              className={`px-2.5 py-2.5 rounded-lg border font-bold text-xs flex items-center gap-1 cursor-pointer ${
+                hud.indicatorSide === 'right'
+                  ? 'bg-amber-400 text-slate-950 border-amber-300 animate-pulse'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
+              }`}
+            >
+              <span>R</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-headlights-btn"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                touch.onToggleHeadlights();
+              }}
+              aria-label="Toggle headlights (H)"
+              className={`px-2.5 sm:px-3 py-2.5 rounded-lg border font-bold text-xs flex items-center gap-1 cursor-pointer ${
+                hud.headlightsOn
+                  ? 'bg-yellow-300 text-slate-950 border-yellow-200'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
+              }`}
+            >
+              <Lightbulb className="w-4 h-4" />
+              <span className="hidden sm:inline">HEADLIGHTS</span>
+            </button>
+
             <TouchHoldButton
-              label="Brake pedal"
+              label="Brake"
               onHoldChange={touch.onBrake}
-              className="w-14 h-14 rounded-xl bg-rose-600/90 active:bg-rose-500 border border-rose-400/60 text-white font-bold text-xs"
+              className="px-3 sm:px-3.5 py-2.5 rounded-lg bg-red-600 hover:bg-red-500 active:bg-red-400 border border-red-400/70 text-white font-bold text-xs"
             >
               <span>BRAKE</span>
             </TouchHoldButton>
+
             <TouchHoldButton
-              label="Gas pedal"
+              label="Accelerate"
               onHoldChange={touch.onGas}
-              className="w-14 h-14 rounded-xl bg-emerald-600/90 active:bg-emerald-500 border border-emerald-400/60 text-white font-bold text-xs"
+              className="sm:hidden px-3 py-2.5 rounded-lg bg-emerald-600 active:bg-emerald-500 border border-emerald-400/70 text-white font-bold text-xs"
             >
               <span>GAS</span>
             </TouchHoldButton>
           </div>
+        </div>
+
+        {/* Subtle Desktop Hint Strip */}
+        <div className="hidden lg:block text-center text-[11px] text-slate-400 hud-text-shadow">
+          WASD / Arrows Steer &amp; Speed · Q/E Indicators · Space Horn · H Headlights · P Pause
         </div>
       </div>
     </div>
@@ -338,6 +527,7 @@ function TouchHoldButton({
   return (
     <button
       type="button"
+      tabIndex={-1}
       aria-label={label}
       onPointerDown={(e) => {
         e.preventDefault();
@@ -357,7 +547,7 @@ function getZoneAlert(hud: HudSnapshot): { text: string; style: string } | null 
   if (hud.activeZone === 'signal') {
     if (hud.activeSignalState === 'red') {
       return {
-        text: 'RED SIGNAL · STOP BEFORE LINE',
+        text: 'RED SIGNAL · STOP BEHIND ZEBRA LINE',
         style: 'bg-rose-950/95 border-rose-500 text-rose-100',
       };
     }
@@ -368,31 +558,43 @@ function getZoneAlert(hud: HudSnapshot): { text: string; style: string } | null 
       };
     }
     return {
-      text: 'GREEN SIGNAL · PROCEED WITH CAUTION',
+      text: 'GREEN SIGNAL · PROCEED SAFELY',
       style: 'bg-emerald-950/95 border-emerald-500 text-emerald-100',
     };
   }
   if (hud.activeZone === 'school') {
     return {
-      text: 'SCHOOL ZONE · KEEP SPEED UNDER 40 KM/H',
+      text: 'SCHOOL ZONE · MAX 30 KM/H',
       style: 'bg-amber-950/95 border-amber-400 text-amber-100',
     };
   }
   if (hud.activeZone === 'hospital') {
     return {
-      text: 'HOSPITAL ZONE · NO HONKING · MAX 40 KM/H',
+      text: 'HOSPITAL ZONE · NO HONK · MAX 30 KM/H',
       style: 'bg-sky-950/95 border-sky-400 text-sky-100',
     };
   }
-  if (hud.activeZone === 'curve_warning') {
+  if (hud.activeZone === 'city') {
     return {
-      text: 'BLIND MOUNTAIN CURVE · STAY IN YOUR LANE',
+      text: 'CITY / MARKET STRETCH · MAX 40 KM/H',
       style: 'bg-amber-950/95 border-amber-400 text-amber-100',
+    };
+  }
+  if (hud.activeZone === 'rain_fog') {
+    return {
+      text: 'RAIN / FOG STRETCH · MAX 50 KM/H',
+      style: 'bg-sky-950/95 border-sky-400 text-sky-100',
+    };
+  }
+  if (hud.activeZone === 'highway') {
+    return {
+      text: 'OPEN HIGHWAY · MAX 80 KM/H',
+      style: 'bg-emerald-950/95 border-emerald-500 text-emerald-100',
     };
   }
   if (hud.requiresHeadlights && !hud.headlightsOn) {
     return {
-      text: 'LOW VISIBILITY · PRESS H TO TURN ON HEADLIGHTS',
+      text: 'LOW VISIBILITY · TURN ON HEADLIGHTS [H]',
       style: 'bg-amber-950/95 border-amber-400 text-amber-100',
     };
   }

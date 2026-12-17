@@ -2,7 +2,7 @@ import type {
   CarSpec,
   HazardKind,
   InputState,
-  LocationSpec,
+  MissionSpec,
   ReportCardSummary,
   RoadZone,
   SafetyTask,
@@ -13,45 +13,88 @@ import type {
 export const CANVAS_LOGICAL_HEIGHT = 760;
 export const PLAYER_SCREEN_Y = 580;
 export const PX_PER_METER = 18;
-// 1 km = 1000m, scaled smoothly for engaging ~45-65s route completion per trip
 export const METERS_PER_GAME_KM = 550;
+export const DIVIDER_WIDTH = 14;
+export const OVERSPEED_GRACE_SEC = 3.0;
 
-export function getLaneWidth(lanes: number): number {
-  if (lanes >= 4) return 84;
-  if (lanes === 3) return 96;
-  return 112;
+export function getLaneWidth(totalLanes: number): number {
+  if (totalLanes >= 4) return 80;
+  return 92;
 }
 
-export function getRoadWidth(lanes: number): number {
-  return lanes * getLaneWidth(lanes);
+export function getRoadWidth(playerLanes: number, oncomingLanes: number): number {
+  const totalLanes = playerLanes + oncomingLanes;
+  return totalLanes * getLaneWidth(totalLanes) + DIVIDER_WIDTH;
 }
 
-export function getLaneCenterOffset(laneIndex: number, lanes: number, laneWidth: number): number {
-  const roadWidth = lanes * laneWidth;
-  return -roadWidth / 2 + laneWidth * (laneIndex + 0.5);
+/**
+ * Global lane index:
+ * 0 .. playerLanes - 1 => left side of central divider (player carriageway)
+ * playerLanes .. totalLanes - 1 => right side of central divider (oncoming carriageway)
+ */
+export function getLaneCenterOffset(
+  laneIndex: number,
+  playerLanes: number,
+  oncomingLanes: number,
+  laneWidth: number
+): number {
+  const totalWidth = (playerLanes + oncomingLanes) * laneWidth + DIVIDER_WIDTH;
+  const leftEdge = -totalWidth / 2;
+  if (laneIndex < playerLanes) {
+    return leftEdge + laneWidth * (laneIndex + 0.5);
+  }
+  return leftEdge + playerLanes * laneWidth + DIVIDER_WIDTH + laneWidth * (laneIndex - playerLanes + 0.5);
 }
 
-export function createInitialTasks(targetDistanceKm: number): SafetyTask[] {
+export function getPlayerBounds(
+  playerLanes: number,
+  oncomingLanes: number,
+  laneWidth: number,
+  carWidth: number
+): { minX: number; maxX: number } {
+  const totalWidth = (playerLanes + oncomingLanes) * laneWidth + DIVIDER_WIDTH;
+  const leftEdge = -totalWidth / 2;
+  const dividerLeftEdge = leftEdge + playerLanes * laneWidth;
+  return {
+    minX: leftEdge + carWidth / 2 + 6,
+    maxX: dividerLeftEdge - carWidth / 2 - 4,
+  };
+}
+
+export function getLaneIndexFromX(
+  x: number,
+  playerLanes: number,
+  oncomingLanes: number,
+  laneWidth: number
+): number {
+  const totalWidth = (playerLanes + oncomingLanes) * laneWidth + DIVIDER_WIDTH;
+  const leftEdge = -totalWidth / 2;
+  const rel = x - leftEdge;
+  const idx = Math.floor(rel / laneWidth);
+  return Math.max(0, Math.min(playerLanes - 1, idx));
+}
+
+export function createInitialTasks(mission: MissionSpec): SafetyTask[] {
   return [
     {
       id: 'distance',
-      title: `Complete ${targetDistanceKm.toFixed(1)} km safely`,
+      title: `Reach destination (${mission.targetDistanceKm.toFixed(1)} km) in time`,
       current: 0,
-      target: targetDistanceKm,
+      target: mission.targetDistanceKm,
       completed: false,
       failed: false,
     },
     {
       id: 'horn_alerts',
-      title: 'Alert 3 pedestrians or stray animals with Horn',
+      title: 'Keep Safety Score ≥ 80% & alert hazards',
       current: 0,
-      target: 3,
+      target: 1,
       completed: false,
       failed: false,
     },
     {
       id: 'rule_compliance',
-      title: 'Obey all Red Lights & Speed/Hospital Zones',
+      title: 'Obey Speed Limits, Signals & Zones',
       current: 0,
       target: 1,
       completed: false,
@@ -60,25 +103,36 @@ export function createInitialTasks(targetDistanceKm: number): SafetyTask[] {
   ];
 }
 
-export function createSimulationState(car: CarSpec, location: LocationSpec): SimulationState {
-  const laneWidth = getLaneWidth(location.lanes);
-  const roadWidth = getRoadWidth(location.lanes);
-  // Spawn safely in a clear center/right lane at gentle cruise speed
-  const startLane = Math.floor(location.lanes / 2);
-  const startX = getLaneCenterOffset(startLane, location.lanes, laneWidth);
+export function createSimulationState(car: CarSpec, mission: MissionSpec): SimulationState {
+  const totalLanes = mission.playerLanes + mission.oncomingLanes;
+  const laneWidth = getLaneWidth(totalLanes);
+  const roadWidth = getRoadWidth(mission.playerLanes, mission.oncomingLanes);
+  const startLane = mission.playerLanes > 1 ? 1 : 0;
+  const startX = getLaneCenterOffset(startLane, mission.playerLanes, mission.oncomingLanes, laneWidth);
 
   return {
     car,
-    location,
+    mission,
     roadWidth,
+    dividerWidth: DIVIDER_WIDTH,
     laneWidth,
+    totalLanes,
     playerX: startX,
     playerY: PLAYER_SCREEN_Y,
+    playerLaneIndex: startLane,
     playerSteerAngle: 0,
-    speedKmh: 36,
+    speedKmh: 38,
+    activeSpeedLimitKmh: mission.defaultSpeedLimitKmh,
+    overspeedGraceTimer: 0,
+    overspeedBeepCooldown: 0,
+    isOverspeeding: false,
     distanceKm: 0,
+    timeRemainingSec: mission.timeLimitSec,
     safetyScore: 100,
     headlightsOn: false,
+    indicatorSide: null,
+    indicatorTimer: 0,
+    indicatorBlinkPhase: 0,
     hornActiveTimer: 0,
     hornCooldown: 0,
     headlightWarningTimer: 0,
@@ -92,19 +146,20 @@ export function createSimulationState(car: CarSpec, location: LocationSpec): Sim
     callouts: [],
     skidMarks: [],
     nextId: 1,
-    spawnCooldown: 0.55, // safe opening grace before first hazard spawns ahead
-    zoneCooldown: 5.0,
+    spawnCooldown: 0.65,
+    zoneCooldown: 4.5,
     hornAlertsCount: 0,
     ruleViolationsCount: 0,
     safePassesCount: 0,
+    indicatorBonusesCount: 0,
+    ambulanceBonusesCount: 0,
     violations: [],
     pendingAwareness: null,
-    tasks: createInitialTasks(location.targetDistanceKm),
+    tasks: createInitialTasks(mission),
     finished: false,
     finishReason: null,
     activeZone: null,
     activeSignalState: null,
-    zoneSpeedGraceTimer: 0,
     soundEvents: [],
   };
 }
@@ -157,49 +212,115 @@ function applyViolation(
 }
 
 export function spawnEntity(state: SimulationState, rng: () => number = Math.random): void {
-  const lanes = state.location.lanes;
-  const lane = Math.floor(rng() * lanes);
-  const w = state.location.hazardWeights;
+  const { playerLanes, oncomingLanes, hazardWeights } = state.mission;
+
+  // 35% chance to spawn ambient oncoming traffic on the opposite side of the central divider
+  if (rng() < 0.35) {
+    const oncomingLane = playerLanes + Math.floor(rng() * oncomingLanes);
+    const x = getLaneCenterOffset(oncomingLane, playerLanes, oncomingLanes, state.laneWidth);
+    const tooClose = state.entities.some(
+      (e) => e.y < 140 && Math.abs(e.x - x) < 42
+    );
+    if (tooClose) return;
+
+    const r = rng();
+    const kind: HazardKind =
+      r < 0.28 ? 'traffic_truck' : r < 0.6 ? 'traffic_taxi' : 'traffic_car';
+    const palette = ['#94A3B8', '#3B82F6', '#E2E8F0', '#0D9488'];
+    const color =
+      kind === 'traffic_truck'
+        ? '#EA580C'
+        : kind === 'traffic_taxi'
+          ? '#FACC15'
+          : palette[Math.floor(rng() * palette.length)];
+    const width = kind === 'traffic_truck' ? 44 : 34;
+    const height = kind === 'traffic_truck' ? 98 : 64;
+    const speed = -(28 + rng() * 24);
+
+    state.entities.push({
+      id: state.nextId++,
+      kind,
+      x,
+      y: -80,
+      width,
+      height,
+      lane: oncomingLane,
+      isOncomingSide: true,
+      speedKmh: speed,
+      baseSpeedKmh: speed,
+      vx: 0,
+      wobblePhase: 0,
+      alertedByHorn: false,
+      passedAwarded: true, // ambient oncoming traffic doesn't count as player overtakes
+      hitTriggered: false,
+      giveWayAwarded: false,
+      indicatorSide: null,
+      color,
+    });
+    return;
+  }
+
+  // Player carriageway spawn
+  const lane = Math.floor(rng() * playerLanes);
   const roll = rng();
 
+  // Rare hazards (stray cows/dogs/drunk pedestrians reduced by 75%; wrong-side bikes kept at ~5%; occasional ambulance)
   let kind: HazardKind = 'traffic_car';
-  if (roll < w.drunkPedestrian * 0.65) {
-    kind = 'drunk_pedestrian';
-  } else if (roll < w.drunkPedestrian * 0.65 + w.wrongSide * 0.6) {
-    kind = rng() < 0.5 ? 'wrong_side_bike' : 'wrong_side_auto';
-  } else if (roll < w.drunkPedestrian * 0.65 + w.wrongSide * 0.6 + w.strayAnimal * 0.6) {
-    kind = rng() < 0.55 ? 'stray_cow' : 'stray_dog';
+  if (roll < hazardWeights.wrongSide) {
+    kind = 'wrong_side_bike'; // ~5%
+  } else if (roll < hazardWeights.wrongSide + hazardWeights.drunkPedestrian) {
+    kind = 'drunk_pedestrian'; // ~1.5-2%
+  } else if (roll < hazardWeights.wrongSide + hazardWeights.drunkPedestrian + hazardWeights.strayAnimal) {
+    kind = rng() < 0.55 ? 'stray_cow' : 'stray_dog'; // ~2%
   } else if (
     roll <
-    w.drunkPedestrian * 0.65 + w.wrongSide * 0.6 + w.strayAnimal * 0.6 + w.pothole * 0.65
+    hazardWeights.wrongSide +
+      hazardWeights.drunkPedestrian +
+      hazardWeights.strayAnimal +
+      hazardWeights.ambulance
+  ) {
+    kind = 'ambulance';
+  } else if (
+    roll <
+    hazardWeights.wrongSide +
+      hazardWeights.drunkPedestrian +
+      hazardWeights.strayAnimal +
+      hazardWeights.ambulance +
+      hazardWeights.pothole
   ) {
     kind = 'pothole';
   } else if (
     roll <
-    w.drunkPedestrian * 0.65 +
-      w.wrongSide * 0.6 +
-      w.strayAnimal * 0.6 +
-      w.pothole * 0.65 +
-      w.speedBreaker * 0.6
+    hazardWeights.wrongSide +
+      hazardWeights.drunkPedestrian +
+      hazardWeights.strayAnimal +
+      hazardWeights.ambulance +
+      hazardWeights.pothole +
+      hazardWeights.speedBreaker
   ) {
     kind = 'speed_breaker';
   } else {
-    const trafficRoll = rng();
-    if (state.location.id === 'kolkata' && trafficRoll < 0.5) {
-      kind = 'traffic_taxi';
-    } else if (state.location.id === 'expressway' && trafficRoll < 0.4) {
-      kind = 'traffic_truck';
-    } else if (trafficRoll < 0.32) {
-      kind = 'traffic_auto';
+    const tRoll = rng();
+    if (state.mission.id === 'mission-1' || state.mission.id === 'mission-2') {
+      kind = tRoll < 0.42 ? 'traffic_taxi' : tRoll < 0.65 ? 'traffic_auto' : tRoll < 0.8 ? 'traffic_truck' : 'traffic_car';
     } else {
-      kind = 'traffic_car';
+      kind = tRoll < 0.35 ? 'traffic_truck' : tRoll < 0.55 ? 'traffic_taxi' : 'traffic_car';
     }
   }
 
-  let x = getLaneCenterOffset(lane, lanes, state.laneWidth);
+  // Only one active ambulance at a time
+  if (kind === 'ambulance' && state.entities.some((e) => e.kind === 'ambulance')) {
+    kind = 'traffic_car';
+  }
+
+  const playerLeftEdge = -state.roadWidth / 2;
+  const playerRightEdge = playerLeftEdge + playerLanes * state.laneWidth;
+
+  let x = getLaneCenterOffset(lane, playerLanes, oncomingLanes, state.laneWidth);
+  let y = -70;
   let width = 34;
   let height = 64;
-  let speedKmh = 28 + rng() * 24;
+  let speedKmh = 20 + rng() * 14;
   let vx = 0;
   let color = '#64748B';
 
@@ -208,124 +329,134 @@ export function spawnEntity(state: SimulationState, rng: () => number = Math.ran
       color = '#FACC15';
       width = 35;
       height = 66;
-      speedKmh = 16 + rng() * 12;
+      speedKmh = 18 + rng() * 12;
       break;
     case 'traffic_truck':
       color = '#EA580C';
-      width = 46;
-      height = 104;
-      speedKmh = 14 + rng() * 10;
+      width = 44;
+      height = 98;
+      speedKmh = 15 + rng() * 10;
       break;
     case 'traffic_auto':
       color = '#16A34A';
       width = 28;
       height = 46;
-      speedKmh = 14 + rng() * 10;
+      speedKmh = 16 + rng() * 10;
       break;
     case 'traffic_car': {
       const palette = ['#94A3B8', '#3B82F6', '#E2E8F0', '#0D9488', '#6366F1'];
       color = palette[Math.floor(rng() * palette.length)];
       width = 34;
       height = 64;
-      speedKmh = 18 + rng() * 12;
+      speedKmh = 20 + rng() * 14;
       break;
     }
+    case 'ambulance':
+      // Approach from behind in player's current lane so giving way feels rewarding!
+      x = getLaneCenterOffset(state.playerLaneIndex, playerLanes, oncomingLanes, state.laneWidth);
+      y = CANVAS_LOGICAL_HEIGHT + 75;
+      width = 38;
+      height = 76;
+      speedKmh = Math.max(66, state.speedKmh + 22);
+      color = '#F8FAFC';
+      break;
     case 'wrong_side_bike':
       color = '#EF4444';
       width = 18;
       height = 38;
-      speedKmh = -(32 + rng() * 20);
+      speedKmh = -(28 + rng() * 14);
       break;
-    case 'wrong_side_auto':
-      color = '#22C55E';
-      width = 28;
-      height = 46;
-      speedKmh = -(24 + rng() * 16);
-      break;
-    case 'drunk_pedestrian': {
-      const fromLeft = rng() < 0.5;
-      x = fromLeft ? -state.roadWidth / 2 - 14 : state.roadWidth / 2 + 14;
-      vx = fromLeft ? 48 : -48;
+    case 'drunk_pedestrian':
+      x = playerLeftEdge - 12;
+      vx = 44;
       width = 18;
       height = 18;
       speedKmh = 0;
       color = '#F97316';
       break;
-    }
-    case 'stray_cow': {
-      const fromLeft = rng() < 0.5;
-      x = fromLeft ? -state.roadWidth / 2 - 18 : state.roadWidth / 2 + 18;
-      vx = fromLeft ? 34 : -34;
-      width = 34;
-      height = 24;
+    case 'stray_cow':
+      x = playerLeftEdge - 16;
+      vx = 32;
+      width = 32;
+      height = 22;
       speedKmh = 0;
       color = '#F5F5F4';
       break;
-    }
-    case 'stray_dog': {
-      const fromLeft = rng() < 0.5;
-      x = fromLeft ? -state.roadWidth / 2 - 10 : state.roadWidth / 2 + 10;
-      vx = fromLeft ? 58 : -58;
+    case 'stray_dog':
+      x = playerLeftEdge - 10;
+      vx = 52;
       width = 20;
       height = 14;
       speedKmh = 0;
       color = '#D97706';
       break;
-    }
     case 'pothole':
-      width = 44;
-      height = 34;
+      width = 42;
+      height = 32;
       speedKmh = 0;
       color = '#0F172A';
       break;
     case 'speed_breaker':
-      x = 0;
-      width = state.roadWidth - 10;
+      x = (playerLeftEdge + playerRightEdge) / 2;
+      width = playerLanes * state.laneWidth - 12;
       height = 16;
       speedKmh = 0;
       color = '#FBBF24';
       break;
   }
 
-  // Avoid spawning vehicles directly overlapping an existing entity near the top
-  const tooClose = state.entities.some(
-    (e) => e.y < 110 && Math.abs(e.x - x) < (e.width + width) * 0.75
-  );
-  if (tooClose) return;
+  if (kind !== 'ambulance') {
+    const tooClose = state.entities.some(
+      (e) => !e.isOncomingSide && e.y < 120 && Math.abs(e.x - x) < (e.width + width) * 0.85
+    );
+    if (tooClose) return;
+  }
 
   state.entities.push({
     id: state.nextId++,
     kind,
     x,
-    y: -65,
+    y,
     width,
     height,
-    lane,
+    lane: kind === 'ambulance' ? state.playerLaneIndex : lane,
+    isOncomingSide: false,
     speedKmh,
+    baseSpeedKmh: speedKmh,
     vx,
     wobblePhase: rng() * Math.PI * 2,
     alertedByHorn: false,
-    passedAwarded: false,
+    passedAwarded: kind === 'ambulance',
     hitTriggered: false,
+    giveWayAwarded: false,
+    indicatorSide: null,
     color,
   });
 }
 
 export function spawnZone(state: SimulationState, rng: () => number = Math.random): void {
-  const w = state.location.hazardWeights;
-  const r = rng();
-  let kind: RoadZone['kind'] = 'school';
+  const w = state.mission.hazardWeights;
+  const total = w.trafficSignal + w.schoolZone + w.hospitalZone + w.cityZone + w.highwayZone;
+  const r = rng() * total;
+
+  let kind: RoadZone['kind'] = 'city';
+  let speedLimitKmh = 40;
 
   if (r < w.trafficSignal) {
     kind = 'signal';
+    speedLimitKmh = state.activeSpeedLimitKmh;
   } else if (r < w.trafficSignal + w.schoolZone) {
     kind = 'school';
+    speedLimitKmh = 30;
   } else if (r < w.trafficSignal + w.schoolZone + w.hospitalZone) {
     kind = 'hospital';
-  } else if (state.location.id === 'darjeeling') {
-    kind = 'curve_warning';
+    speedLimitKmh = 30;
+  } else if (r < w.trafficSignal + w.schoolZone + w.hospitalZone + w.cityZone) {
+    kind = state.mission.weather === 'clear' ? 'city' : 'rain_fog';
+    speedLimitKmh = state.mission.weather === 'clear' ? 40 : 50;
   } else {
-    kind = 'school';
+    kind = state.mission.weather === 'clear' ? 'highway' : 'rain_fog';
+    speedLimitKmh = state.mission.weather === 'clear' ? 80 : 50;
   }
 
   const height = kind === 'signal' ? 140 : 320;
@@ -337,10 +468,12 @@ export function spawnZone(state: SimulationState, rng: () => number = Math.rando
     kind,
     y: -height - 40,
     height,
+    speedLimitKmh,
     signalState: initialSignal,
     signalTimer: initialSignal === 'red' ? 3.8 : 4.2,
     triggeredViolation: false,
     clearedAwarded: false,
+    limitApplied: false,
   });
 }
 
@@ -355,8 +488,8 @@ export function checkAABB(
   bh: number
 ): boolean {
   return (
-    Math.abs(ax - bx) < (aw + bw) * 0.45 &&
-    Math.abs(ay - by) < (ah + bh) * 0.45
+    Math.abs(ax - bx) < (aw + bw) * 0.44 &&
+    Math.abs(ay - by) < (ah + bh) * 0.44
   );
 }
 
@@ -372,11 +505,28 @@ export function stepSimulation(
 
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
   state.elapsedSec += dt;
+  state.timeRemainingSec = Math.max(0, state.timeRemainingSec - dt);
   state.soundEvents = [];
 
-  // Handle headlight toggle
   if (input.headlightsJustToggled) {
     state.headlightsOn = !state.headlightsOn;
+  }
+
+  // Blinking L/R Indicators
+  if (input.leftIndicatorToggled) {
+    state.indicatorSide = state.indicatorSide === 'left' ? null : 'left';
+    state.indicatorTimer = state.indicatorSide ? 6.0 : 0;
+  }
+  if (input.rightIndicatorToggled) {
+    state.indicatorSide = state.indicatorSide === 'right' ? null : 'right';
+    state.indicatorTimer = state.indicatorSide ? 6.0 : 0;
+  }
+  if (state.indicatorTimer > 0) {
+    state.indicatorTimer = Math.max(0, state.indicatorTimer - dt);
+    state.indicatorBlinkPhase += dt * 7;
+    if (state.indicatorTimer <= 0) {
+      state.indicatorSide = null;
+    }
   }
 
   // Decay timers
@@ -387,15 +537,13 @@ export function stepSimulation(
 
   // Speed & braking physics
   const { physics } = state.car;
-  const effectiveMaxSpeed = physics.maxSpeedKmh;
-  const effectiveBraking = physics.brakingDecel * state.location.brakingMultiplier;
+  const effectiveBraking = physics.brakingDecel * state.mission.brakingMultiplier;
 
   if (input.up) {
-    state.speedKmh = Math.min(effectiveMaxSpeed, state.speedKmh + physics.acceleration * dt);
+    state.speedKmh = Math.min(physics.maxSpeedKmh, state.speedKmh + physics.acceleration * dt);
   } else if (input.down) {
     const prevSpeed = state.speedKmh;
     state.speedKmh = Math.max(0, state.speedKmh - effectiveBraking * dt);
-    // Emit skid marks & brake screech when braking hard above 45 km/h
     if (prevSpeed > 45 && state.speedKmh > 12) {
       if (Math.floor(state.elapsedSec * 12) % 3 === 0) {
         state.skidMarks.push(
@@ -420,40 +568,70 @@ export function stepSimulation(
       }
     }
   } else {
-    // Gentle engine coasting drag toward 28 km/h minimum idle or 0 if stopped
-    if (state.speedKmh > 32) {
-      state.speedKmh = Math.max(32, state.speedKmh - 10 * dt);
+    // Gentle cruise floor toward 36 km/h so driving feels fluid
+    if (state.speedKmh > 38) {
+      state.speedKmh = Math.max(38, state.speedKmh - 9 * dt);
+    } else if (state.speedKmh < 34) {
+      state.speedKmh = Math.min(34, state.speedKmh + 12 * dt);
     }
   }
 
-  // Lateral steering
+  // Combined Steering: Desktop/Touch Buttons + Analog Tilt Steering
   let steerInput = 0;
   if (input.left) steerInput -= 1;
   if (input.right) steerInput += 1;
+  if (Math.abs(input.tiltSteer) > 0.01) {
+    steerInput = Math.max(-1, Math.min(1, steerInput + input.tiltSteer));
+  }
 
-  // Steering responsiveness scales nicely with speed (still responsive at low speed)
   const steerFactor = 0.45 + 0.55 * Math.min(1, state.speedKmh / 50);
   state.playerX += steerInput * physics.steerSpeed * steerFactor * dt;
 
-  // Clamp inside road boundaries with slight shoulder margin
-  const maxOffset = state.roadWidth / 2 - physics.width / 2 - 4;
-  state.playerX = Math.max(-maxOffset, Math.min(maxOffset, state.playerX));
+  // Clamp within player's side of the 2-way highway (never cross central divider)
+  const bounds = getPlayerBounds(
+    state.mission.playerLanes,
+    state.mission.oncomingLanes,
+    state.laneWidth,
+    physics.width
+  );
+  state.playerX = Math.max(bounds.minX, Math.min(bounds.maxX, state.playerX));
 
-  // Smooth visual tilt
+  // Turn Indicator Lane-Change Bonus check
+  const newLane = getLaneIndexFromX(
+    state.playerX,
+    state.mission.playerLanes,
+    state.mission.oncomingLanes,
+    state.laneWidth
+  );
+  if (newLane !== state.playerLaneIndex) {
+    const movedLeft = newLane < state.playerLaneIndex;
+    const movedRight = newLane > state.playerLaneIndex;
+    if (
+      (movedLeft && state.indicatorSide === 'left') ||
+      (movedRight && state.indicatorSide === 'right')
+    ) {
+      state.indicatorBonusesCount += 1;
+      state.safetyScore = Math.min(100, state.safetyScore + 2);
+      addCallout(state, '+5 Safe Indicator!', state.playerX, state.playerY - 46, '#38BDF8', 1.15);
+      state.soundEvents.push({ type: 'alert_ack' });
+    }
+    state.playerLaneIndex = newLane;
+  }
+
   const targetAngle = steerInput * 0.14 * steerFactor;
   state.playerSteerAngle += (targetAngle - state.playerSteerAngle) * Math.min(1, dt * 12);
 
-  // Forward world scroll
+  // World scroll & distance
   const speedMs = state.speedKmh / 3.6;
   const scrollPx = speedMs * PX_PER_METER * dt;
   state.worldScrollPx += scrollPx;
   state.distanceKm += (speedMs * dt) / METERS_PER_GAME_KM;
 
-  if (state.location.id === 'darjeeling') {
-    state.curveOffsetPhase += speedMs * dt * 0.035;
+  if (state.mission.weather === 'fog') {
+    state.curveOffsetPhase += speedMs * dt * 0.03;
   }
 
-  // Update skid marks scrolling down
+  // Scroll skid marks
   for (let i = state.skidMarks.length - 1; i >= 0; i--) {
     state.skidMarks[i].y1 += scrollPx;
     state.skidMarks[i].y2 += scrollPx;
@@ -463,7 +641,7 @@ export function stepSimulation(
     }
   }
 
-  // Update zones & evaluate active zone
+  // Update Zones & Speed Limit Signboards
   state.activeZone = null;
   state.activeSignalState = null;
 
@@ -485,16 +663,18 @@ export function stepSimulation(
           z.signalTimer = 4.2;
         }
       }
+    } else if (!z.limitApplied && z.y + 40 >= state.playerY - 180) {
+      // Roadside Speed Limit Signboard updates HUD limit as player passes the pole
+      z.limitApplied = true;
+      state.activeSpeedLimitKmh = z.speedLimitKmh;
     }
 
-    const playerInsideZone =
-      state.playerY >= z.y && state.playerY <= z.y + z.height;
+    const playerInsideZone = state.playerY >= z.y && state.playerY <= z.y + z.height;
 
     if (playerInsideZone) {
       state.activeZone = z.kind;
       if (z.kind === 'signal') {
         state.activeSignalState = z.signalState;
-        // Stop line is near z.y + z.height * 0.65
         const stopLineY = z.y + z.height * 0.65;
         if (
           z.signalState === 'red' &&
@@ -515,29 +695,9 @@ export function stepSimulation(
           addCallout(state, '-15 Red Light!', state.playerX, state.playerY - 48, '#EF4444');
           state.soundEvents.push({ type: 'thud' });
         }
-      } else if (z.kind === 'school' || z.kind === 'hospital') {
-        if (state.speedKmh > 44 && !z.triggeredViolation) {
-          state.zoneSpeedGraceTimer += dt;
-          if (state.zoneSpeedGraceTimer > 0.65) {
-            z.triggeredViolation = true;
-            const zoneLabel = z.kind === 'school' ? 'School Zone' : 'Hospital Zone';
-            applyViolation(
-              state,
-              `Overspeeding in ${zoneLabel}`,
-              12,
-              `Tip: Always slow down below 40 km/h in ${zoneLabel}s to keep braking distance short!`,
-              'zone',
-              true
-            );
-            addCallout(state, '-12 Over 40 km/h!', state.playerX, state.playerY - 48, '#EF4444');
-          }
-        } else {
-          state.zoneSpeedGraceTimer = 0;
-        }
       }
     }
 
-    // Reward clean zone clearance
     if (z.y > state.playerY + 40 && !z.clearedAwarded && !z.triggeredViolation) {
       z.clearedAwarded = true;
       if (z.kind === 'signal' || z.kind === 'school' || z.kind === 'hospital') {
@@ -550,7 +710,34 @@ export function stepSimulation(
     }
   }
 
-  // Handle Horn Mechanic
+  // Overspeeding check with 3-second grace period + gentle warning beep
+  state.overspeedBeepCooldown = Math.max(0, state.overspeedBeepCooldown - dt);
+  if (state.speedKmh > state.activeSpeedLimitKmh + 1) {
+    state.isOverspeeding = true;
+    state.overspeedGraceTimer += dt;
+    if (state.overspeedBeepCooldown <= 0) {
+      state.soundEvents.push({ type: 'speed_warn' });
+      state.overspeedBeepCooldown = 0.95;
+    }
+    if (state.overspeedGraceTimer >= OVERSPEED_GRACE_SEC) {
+      state.overspeedGraceTimer = 0;
+      applyViolation(
+        state,
+        `Overspeeding (${Math.round(state.speedKmh)} in ${state.activeSpeedLimitKmh} km/h zone)`,
+        10,
+        `Tip: Watch the circular roadside speed limit sign (${state.activeSpeedLimitKmh} km/h) and ease off the accelerator!`,
+        'zone',
+        false
+      );
+      addCallout(state, `-10 Over ${state.activeSpeedLimitKmh}!`, state.playerX, state.playerY - 52, '#EF4444');
+      state.soundEvents.push({ type: 'thud' });
+    }
+  } else {
+    state.isOverspeeding = false;
+    state.overspeedGraceTimer = 0;
+  }
+
+  // Horn Mechanic
   if (input.hornJustPressed && state.hornCooldown <= 0) {
     state.hornActiveTimer = 0.45;
     state.hornCooldown = 0.35;
@@ -567,7 +754,6 @@ export function stepSimulation(
       );
       addCallout(state, '-10 No-Honk Zone!', state.playerX, state.playerY - 52, '#EF4444');
     } else {
-      // Alert nearby stray animals or drunk pedestrians ahead within 240px
       let alertedSomeone = false;
       for (const e of state.entities) {
         if (
@@ -579,8 +765,7 @@ export function stepSimulation(
           e.y > state.playerY - 260
         ) {
           e.alertedByHorn = true;
-          // Make them pause or step away toward nearest sidewalk
-          e.vx = e.x >= 0 ? 75 : -75;
+          e.vx = -75; // step back cleanly to left sidewalk
           alertedSomeone = true;
           state.hornAlertsCount += 1;
           addCallout(state, '+10 Safe Alert!', e.x, e.y - 24, '#38BDF8');
@@ -593,7 +778,7 @@ export function stepSimulation(
   }
 
   // Headlights requirement check in monsoon / fog
-  if (state.location.requiresHeadlights && !state.headlightsOn && state.elapsedSec > 4) {
+  if (state.mission.requiresHeadlights && !state.headlightsOn && state.elapsedSec > 4) {
     state.headlightWarningTimer += dt;
     if (state.headlightWarningTimer >= 6.0) {
       state.headlightWarningTimer = 0;
@@ -601,7 +786,7 @@ export function stepSimulation(
         state,
         'Driving Without Headlights',
         8,
-        'Tip: Press H (or tap Lights) to turn on Headlights during heavy rain or mountain fog!',
+        'Tip: Turn on Headlights during heavy monsoon rain or mountain fog!',
         'visibility',
         true
       );
@@ -615,43 +800,101 @@ export function stepSimulation(
   state.spawnCooldown -= dt;
   if (state.spawnCooldown <= 0) {
     spawnEntity(state, rng);
-    const speedFactor = Math.max(0.55, 1.35 - state.speedKmh / 180);
-    state.spawnCooldown = (0.75 + rng() * 0.65) * speedFactor;
+    const speedFactor = Math.max(0.55, 1.3 - state.speedKmh / 180);
+    state.spawnCooldown = (0.7 + rng() * 0.6) * speedFactor;
   }
 
   state.zoneCooldown -= dt;
   if (state.zoneCooldown <= 0) {
     spawnZone(state, rng);
-    state.zoneCooldown = 7.5 + rng() * 4.5;
+    state.zoneCooldown = 6.5 + rng() * 4.0;
+  }
+
+  // Smart NPC Traffic Behavior: stay in lanes, slow down for vehicle ahead, stop at red lights!
+  const activeRedStopLines = state.zones
+    .filter((z) => z.kind === 'signal' && z.signalState === 'red')
+    .map((z) => z.y + z.height * 0.65);
+
+  for (const e of state.entities) {
+    if (
+      e.isOncomingSide ||
+      (e.kind !== 'traffic_car' &&
+        e.kind !== 'traffic_taxi' &&
+        e.kind !== 'traffic_truck' &&
+        e.kind !== 'traffic_auto')
+    ) {
+      continue;
+    }
+
+    let targetSpeed = e.baseSpeedKmh;
+
+    // 1. Stop behind red light stop line
+    for (const stopY of activeRedStopLines) {
+      const distToStop = stopY - (e.y + e.height / 2);
+      if (distToStop > 0 && distToStop < 110) {
+        targetSpeed = 0;
+        break;
+      }
+    }
+
+    // 2. Slow down for vehicle ahead in the same lane
+    for (const other of state.entities) {
+      if (other.id === e.id || other.isOncomingSide || other.lane !== e.lane) continue;
+      if (
+        other.kind === 'pothole' ||
+        other.kind === 'speed_breaker' ||
+        other.kind === 'wrong_side_bike'
+      ) {
+        continue;
+      }
+      const gap = (e.y - e.height / 2) - (other.y + other.height / 2);
+      if (gap > 0 && gap < 95) {
+        targetSpeed = Math.min(targetSpeed, Math.max(0, other.speedKmh));
+      }
+    }
+
+    e.speedKmh += (targetSpeed - e.speedKmh) * Math.min(1, dt * 4.5);
   }
 
   // Update entities & check collisions
   for (let i = state.entities.length - 1; i >= 0; i--) {
     const e = state.entities[i];
-    // Relative vertical motion
     const entitySpeedMs = e.speedKmh / 3.6;
     const relScrollPx = (speedMs - entitySpeedMs) * PX_PER_METER * dt;
     e.y += relScrollPx;
 
-    // Lateral movement for pedestrians & stray animals
     if (e.kind === 'drunk_pedestrian') {
       e.wobblePhase += dt * 7;
-      const wobble = Math.sin(e.wobblePhase) * 28;
+      const wobble = Math.sin(e.wobblePhase) * 24;
       if (e.alertedByHorn) {
         e.x += e.vx * dt;
       } else if (e.y > -20 && e.y < CANVAS_LOGICAL_HEIGHT) {
-        e.x += (e.vx * 0.7 + wobble) * dt;
+        e.x += (e.vx * 0.65 + wobble) * dt;
       }
     } else if (e.kind === 'stray_cow' || e.kind === 'stray_dog') {
       if (e.alertedByHorn) {
-        // Pause briefly or step back to curb
         e.x += e.vx * 0.85 * dt;
       } else if (e.y > -20 && e.y < CANVAS_LOGICAL_HEIGHT) {
         e.x += e.vx * dt;
       }
     }
 
-    // Check collision with player
+    // Ambulance Give-Way Bonus check
+    if (
+      e.kind === 'ambulance' &&
+      !e.giveWayAwarded &&
+      !e.hitTriggered &&
+      e.y < state.playerY - 12 &&
+      Math.abs(e.x - state.playerX) > state.laneWidth * 0.65
+    ) {
+      e.giveWayAwarded = true;
+      state.ambulanceBonusesCount += 1;
+      state.safetyScore = Math.min(100, state.safetyScore + 5);
+      addCallout(state, '+15 Ambulance Give-Way!', state.playerX, state.playerY - 52, '#38BDF8', 1.4);
+      state.soundEvents.push({ type: 'chime' });
+    }
+
+    // Collision check
     if (
       !e.hitTriggered &&
       checkAABB(
@@ -679,7 +922,7 @@ export function stepSimulation(
             e.kind === 'pothole' ? 'Fast Pothole Impact' : 'Unmarked Speed Breaker Impact',
             penalty,
             `Tip: Slow down below 40 km/h over ${
-              e.kind === 'pothole' ? 'waterlogged potholes' : 'speed breakers'
+              e.kind === 'pothole' ? 'potholes' : 'speed breakers'
             } to protect suspension and control!`,
             'zone',
             false
@@ -692,31 +935,33 @@ export function stepSimulation(
             '#F59E0B'
           );
         } else {
-          // Smoothly traversed under 40 km/h!
           addCallout(state, 'Smooth Crossing', state.playerX, state.playerY - 36, '#10B981', 0.9);
         }
       } else {
-        // Vehicle, wrong-side driver, pedestrian, or stray animal crash
         state.screenShake = 0.7;
         state.hitFlashTimer = 0.25;
         state.speedKmh = Math.max(12, state.speedKmh * 0.35);
         state.soundEvents.push({ type: 'crash' });
 
         let title = 'Vehicle Collision';
-        let tip = 'Tip: Maintain a safe 2-second following gap and check adjacent lanes before overtaking!';
+        let tip = 'Tip: Maintain a safe 2-second gap and use L/R indicators before changing lanes!';
         let penalty = 18;
 
-        if (e.kind === 'wrong_side_auto' || e.kind === 'wrong_side_bike') {
-          title = 'Wrong-Side Driver Collision';
-          tip = 'Tip: Watch for oncoming wrong-side riders near dividers and anticipate sudden lane changes!';
+        if (e.kind === 'ambulance') {
+          title = 'Blocked Emergency Ambulance';
+          tip = 'Tip: Always yield and clear the lane immediately when an Ambulance approaches!';
+          penalty = 20;
+        } else if (e.kind === 'wrong_side_bike') {
+          title = 'Wrong-Side Rider Collision';
+          tip = 'Tip: Stay alert for occasional wrong-side riders and brake early!';
           penalty = 20;
         } else if (e.kind === 'drunk_pedestrian') {
           title = 'Pedestrian Hazard Impact';
-          tip = 'Tip: Watch the roadside for erratic pedestrians — slow down and tap Spacebar to honk early!';
+          tip = 'Tip: Watch the roadside for erratic pedestrians — slow down and honk early!';
           penalty = 22;
         } else if (e.kind === 'stray_cow' || e.kind === 'stray_dog') {
           title = 'Stray Animal Impact';
-          tip = 'Tip: Stray cattle and dogs can enter lanes unpredictably — brake gently and honk to alert them!';
+          tip = 'Tip: Stray animals can enter lanes unpredictably — brake gently and honk!';
           penalty = 20;
         }
 
@@ -725,7 +970,7 @@ export function stepSimulation(
       }
     }
 
-    // Safe Pass bonus when overtaking traffic or passing a non-roadblock hazard cleanly
+    // Safe Pass bonus
     if (
       !e.passedAwarded &&
       !e.hitTriggered &&
@@ -738,8 +983,7 @@ export function stepSimulation(
       addCallout(state, '+10 Safe Pass', state.playerX, state.playerY - 40, '#10B981', 1.0);
     }
 
-    // Cull entities off screen
-    if (e.y > CANVAS_LOGICAL_HEIGHT + 160 || e.y < -420) {
+    if (e.y > CANVAS_LOGICAL_HEIGHT + 180 || e.y < -420) {
       state.entities.splice(i, 1);
     }
   }
@@ -756,28 +1000,26 @@ export function stepSimulation(
 
   // Update tasks
   const distTask = state.tasks[0];
-  distTask.current = Math.min(state.location.targetDistanceKm, Number(state.distanceKm.toFixed(2)));
-  if (state.distanceKm >= state.location.targetDistanceKm && state.safetyScore > 0) {
+  distTask.current = Math.min(state.mission.targetDistanceKm, Number(state.distanceKm.toFixed(2)));
+  if (state.distanceKm >= state.mission.targetDistanceKm && state.timeRemainingSec > 0) {
     distTask.completed = true;
   }
 
-  const hornTask = state.tasks[1];
-  hornTask.current = Math.min(hornTask.target, state.hornAlertsCount);
-  if (hornTask.current >= hornTask.target) {
-    hornTask.completed = true;
-  }
+  const scoreTask = state.tasks[1];
+  scoreTask.current = Math.round(state.safetyScore);
+  scoreTask.completed =
+    state.distanceKm >= state.mission.targetDistanceKm &&
+    state.safetyScore >= state.mission.minSafetyScoreToUnlock;
+  scoreTask.failed = state.safetyScore < state.mission.minSafetyScoreToUnlock;
 
   const ruleTask = state.tasks[2];
   const majorRuleViolations = state.violations.filter(
-    (v) =>
-      v.title.includes('Red Light') ||
-      v.title.includes('School Zone') ||
-      v.title.includes('Hospital Zone')
+    (v) => v.title.includes('Red Light') || v.title.includes('Overspeeding')
   ).length;
   if (majorRuleViolations > 0) {
     ruleTask.failed = true;
     ruleTask.completed = false;
-  } else if (state.distanceKm >= state.location.targetDistanceKm) {
+  } else if (state.distanceKm >= state.mission.targetDistanceKm) {
     ruleTask.current = 1;
     ruleTask.completed = true;
   }
@@ -786,47 +1028,66 @@ export function stepSimulation(
   if (state.safetyScore <= 0) {
     state.safetyScore = 0;
     state.finished = true;
-    state.finishReason = 'failed';
-  } else if (state.distanceKm >= state.location.targetDistanceKm) {
-    state.distanceKm = state.location.targetDistanceKm;
+    state.finishReason = 'failed_score';
+  } else if (state.timeRemainingSec <= 0 && state.distanceKm < state.mission.targetDistanceKm) {
+    state.finished = true;
+    state.finishReason = 'failed_timeout';
+  } else if (state.distanceKm >= state.mission.targetDistanceKm) {
+    state.distanceKm = state.mission.targetDistanceKm;
     state.finished = true;
     state.finishReason = 'completed';
     state.soundEvents.push({ type: 'chime' });
   }
 }
 
-export function buildReportCard(state: SimulationState): ReportCardSummary {
+export function computeProjectedStars(safetyScore: number): number {
+  const s = Math.round(safetyScore);
+  if (s >= 92) return 5;
+  if (s >= 80) return 4;
+  if (s >= 65) return 3;
+  if (s >= 45) return 2;
+  return 1;
+}
+
+export function buildReportCard(
+  state: SimulationState,
+  previouslyUnlockedMission: number
+): ReportCardSummary {
   const tasksCompleted = state.tasks.filter((t) => t.completed).length;
   const score = Math.round(state.safetyScore);
 
+  const missionPassed =
+    state.finishReason === 'completed' &&
+    score >= state.mission.minSafetyScoreToUnlock;
+
   let stars = 1;
   if (state.finishReason === 'completed') {
-    if (score >= 92 && tasksCompleted === 3) {
-      stars = 5;
-    } else if (score >= 80 && tasksCompleted >= 2) {
-      stars = 4;
-    } else if (score >= 60) {
-      stars = 3;
-    } else if (score >= 35) {
-      stars = 2;
-    } else {
-      stars = 1;
-    }
+    stars = computeProjectedStars(score);
   }
+
+  const nextMissionNumber = state.mission.number + 1;
+  const nextMissionUnlocked =
+    missionPassed && nextMissionNumber <= 4 && previouslyUnlockedMission < nextMissionNumber;
 
   return {
     stars,
     finalScore: score,
     distanceKm: Number(state.distanceKm.toFixed(2)),
-    targetDistanceKm: state.location.targetDistanceKm,
+    targetDistanceKm: state.mission.targetDistanceKm,
+    timeRemainingSec: Math.ceil(state.timeRemainingSec),
     tasksCompleted,
     totalTasks: state.tasks.length,
-    fiveStarBadge: stars === 5 && tasksCompleted === state.tasks.length,
+    fiveStarBadge: missionPassed && stars === 5 && tasksCompleted >= 2,
+    missionPassed,
+    nextMissionUnlocked,
+    unlockedMissionNumber: nextMissionUnlocked ? nextMissionNumber : null,
     violations: [...state.violations],
     safePasses: state.safePassesCount,
     hornAlerts: state.hornAlertsCount,
+    indicatorBonuses: state.indicatorBonusesCount,
+    ambulanceBonuses: state.ambulanceBonusesCount,
     carName: state.car.name,
-    locationName: state.location.name,
-    finishedReason: state.finishReason ?? 'completed',
+    missionName: state.mission.name,
+    finishReason: state.finishReason ?? 'completed',
   };
 }

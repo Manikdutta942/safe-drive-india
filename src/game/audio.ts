@@ -21,7 +21,9 @@ export class ProceduralAudioEngine {
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
     if (!this.ctx) {
@@ -119,6 +121,12 @@ export class ProceduralAudioEngine {
         case 'alert_ack':
           this.playAlertAck();
           break;
+        case 'speed_warn':
+          this.playSpeedWarn();
+          break;
+        case 'seatbelt':
+          this.playSeatbeltClick();
+          break;
       }
     }
   }
@@ -126,7 +134,6 @@ export class ProceduralAudioEngine {
   private playHorn(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    // Classic dual-tone Indian car horn (~415 Hz + ~523 Hz)
     const freqs = [415, 523];
     const master = this.ctx.createGain();
     const filter = this.ctx.createBiquadFilter();
@@ -151,6 +158,42 @@ export class ProceduralAudioEngine {
     }
   }
 
+  private playSpeedWarn(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(660, now + 0.07);
+    gain.gain.setValueAtTime(0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  private playSeatbeltClick(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = [440, 660];
+    notes.forEach((f, i) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + i * 0.05;
+      osc.frequency.setValueAtTime(f, t);
+      gain.gain.setValueAtTime(0.09, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.11);
+    });
+  }
+
   private playThud(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
@@ -159,10 +202,8 @@ export class ProceduralAudioEngine {
     osc.type = 'sine';
     osc.frequency.setValueAtTime(135, now);
     osc.frequency.exponentialRampToValueAtTime(36, now + 0.16);
-
     gain.gain.setValueAtTime(0.24, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-
     osc.connect(gain);
     gain.connect(this.ctx.destination);
     osc.start(now);

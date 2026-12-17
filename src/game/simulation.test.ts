@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getCarById, getLocationById, CARS, LOCATIONS } from './catalog';
+import { CARS, MISSIONS, getCarById, getMissionById } from './catalog';
 import {
+  OVERSPEED_GRACE_SEC,
+  PLAYER_SCREEN_Y,
   buildReportCard,
   createSimulationState,
+  getLaneCenterOffset,
   stepSimulation,
-  PLAYER_SCREEN_Y,
 } from './simulation';
 import type { InputState } from './types';
 
@@ -14,20 +16,23 @@ const idleInput: InputState = {
   down: false,
   left: false,
   right: false,
+  tiltSteer: 0,
   hornJustPressed: false,
   headlightsJustToggled: false,
+  leftIndicatorToggled: false,
+  rightIndicatorToggled: false,
 };
 
-test('catalog ships all 6 unlocked cars and 4 Indian locations', () => {
+test('catalog ships all 6 free cars and 4 progressive missions', () => {
   assert.equal(CARS.length, 6);
-  assert.equal(LOCATIONS.length, 4);
-  assert.equal(getLocationById('expressway').lanes, 4);
-  assert.equal(getLocationById('darjeeling').lanes, 2);
-  assert.equal(getLocationById('mumbai').requiresHeadlights, true);
+  assert.equal(MISSIONS.length, 4);
+  assert.equal(getMissionById('mission-1').name, 'Kharagpur to Kolkata (NH-16)');
+  assert.equal(getMissionById('mission-3').requiresHeadlights, true);
+  assert.equal(getMissionById('mission-4').weather, 'fog');
 });
 
 test('game survives initial seconds without any player input', () => {
-  const state = createSimulationState(getCarById('desi-hatch'), getLocationById('kolkata'));
+  const state = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
   for (let i = 0; i < 90; i++) {
     stepSimulation(state, idleInput, 1 / 60, () => 0.9);
   }
@@ -36,125 +41,137 @@ test('game survives initial seconds without any player input', () => {
   assert.ok(state.distanceKm > 0);
 });
 
-test('monsoon braking distance is longer than dry city braking', () => {
-  const dry = createSimulationState(getCarById('desi-hatch'), getLocationById('kolkata'));
-  const wet = createSimulationState(getCarById('desi-hatch'), getLocationById('mumbai'));
-  dry.speedKmh = 90;
-  wet.speedKmh = 90;
+test('overspeeding triggers 3-second grace warning before deducting Safety Score', () => {
+  const state = createSimulationState(getCarById('hyper-supercar'), getMissionById('mission-2'));
+  state.spawnCooldown = 10;
+  state.zoneCooldown = 10;
+  state.activeSpeedLimitKmh = 30;
+  state.speedKmh = 58;
 
-  const brakeInput: InputState = { ...idleInput, down: true };
-  stepSimulation(dry, brakeInput, 0.05, () => 0.9);
-  stepSimulation(wet, brakeInput, 0.05, () => 0.9);
+  // Under 3s: flashes overspeeding + beep event, no penalty yet
+  for (let i = 0; i < 40; i++) {
+    stepSimulation(state, { ...idleInput, up: true }, 0.05, () => 0.9);
+  }
+  assert.equal(state.isOverspeeding, true);
+  assert.equal(state.safetyScore, 100);
 
-  assert.ok(wet.speedKmh > dry.speedKmh, 'Wet road should retain more speed while braking');
+  // Cross 3.0s grace threshold
+  for (let i = 0; i < 25; i++) {
+    stepSimulation(state, { ...idleInput, up: true }, 0.05, () => 0.9);
+  }
+  assert.ok(OVERSPEED_GRACE_SEC === 3.0);
+  assert.ok(state.safetyScore < 100);
+  assert.ok(state.violations.some((v) => v.title.includes('Overspeeding')));
 });
 
-test('honking alerts stray animals and penalizes inside Hospital Zones', () => {
-  const state = createSimulationState(getCarById('kolkata-taxi'), getLocationById('kolkata'));
+test('NPC traffic stops cleanly behind Red Lights', () => {
+  const state = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
+  const m = state.mission;
+  const laneX = getLaneCenterOffset(0, m.playerLanes, m.oncomingLanes, state.laneWidth);
+
+  state.zones.push({
+    id: 50,
+    kind: 'signal',
+    y: 200,
+    height: 140,
+    speedLimitKmh: 40,
+    signalState: 'red',
+    signalTimer: 5,
+    triggeredViolation: false,
+    clearedAwarded: false,
+    limitApplied: true,
+  });
+
   state.entities.push({
-    id: 99,
-    kind: 'stray_cow',
-    x: state.playerX,
-    y: PLAYER_SCREEN_Y - 140,
-    width: 34,
-    height: 24,
-    lane: 1,
-    speedKmh: 0,
-    vx: 20,
+    id: 51,
+    kind: 'traffic_taxi',
+    x: laneX,
+    y: 220, // stop line is 200 + 140*0.65 = 291; taxi bottom is 253 => 38px before stop line
+    width: 35,
+    height: 66,
+    lane: 0,
+    isOncomingSide: false,
+    speedKmh: 28,
+    baseSpeedKmh: 28,
+    vx: 0,
     wobblePhase: 0,
     alertedByHorn: false,
     passedAwarded: false,
     hitTriggered: false,
-    color: '#fff',
+    giveWayAwarded: false,
+    indicatorSide: null,
+    color: '#FACC15',
   });
 
-  stepSimulation(state, { ...idleInput, hornJustPressed: true }, 0.016, () => 0.9);
-  assert.equal(state.hornAlertsCount, 1);
-  assert.equal(state.entities[0].alertedByHorn, true);
-
-  // Now test honking inside a Hospital Zone
-  state.hornCooldown = 0;
-  state.zones.push({
-    id: 100,
-    kind: 'hospital',
-    y: PLAYER_SCREEN_Y - 80,
-    height: 260,
-    signalState: 'green',
-    signalTimer: 4,
-    triggeredViolation: false,
-    clearedAwarded: false,
-  });
-
-  const scoreBefore = state.safetyScore;
-  stepSimulation(state, { ...idleInput, hornJustPressed: true }, 0.016, () => 0.9);
-  assert.ok(state.safetyScore < scoreBefore);
-  assert.ok(state.violations.some((v) => v.title.includes('Hospital Zone')));
-});
-
-test('SUV suspension mitigates pothole penalty compared to supercar', () => {
-  const suvState = createSimulationState(getCarById('desi-suv'), getLocationById('mumbai'));
-  const superState = createSimulationState(getCarById('hyper-supercar'), getLocationById('mumbai'));
-
-  for (const s of [suvState, superState]) {
-    s.speedKmh = 65;
-    s.entities.push({
-      id: 50,
-      kind: 'pothole',
-      x: s.playerX,
-      y: PLAYER_SCREEN_Y,
-      width: 44,
-      height: 34,
-      lane: 1,
-      speedKmh: 0,
-      vx: 0,
-      wobblePhase: 0,
-      alertedByHorn: false,
-      passedAwarded: false,
-      hitTriggered: false,
-      color: '#000',
-    });
-    stepSimulation(s, idleInput, 0.016, () => 0.9);
+  for (let i = 0; i < 20; i++) {
+    stepSimulation(state, idleInput, 0.05, () => 0.9);
   }
-
-  assert.ok(
-    suvState.safetyScore > superState.safetyScore,
-    `SUV (${suvState.safetyScore}) should lose fewer points than Supercar (${superState.safetyScore})`
-  );
+  assert.ok(state.entities[0].speedKmh < 5, `Expected NPC taxi to brake for red light, got ${state.entities[0].speedKmh}`);
 });
 
-test('crossing red signal triggers awareness tip and penalty', () => {
-  const state = createSimulationState(getCarById('desi-hatch'), getLocationById('kolkata'));
-  state.speedKmh = 50;
-  const height = 140;
-  // Position signal so stop line (y + height * 0.65) aligns with PLAYER_SCREEN_Y
-  state.zones.push({
-    id: 77,
-    kind: 'signal',
-    y: PLAYER_SCREEN_Y - height * 0.65,
-    height,
-    signalState: 'red',
-    signalTimer: 3,
-    triggeredViolation: false,
-    clearedAwarded: false,
+test('turn indicator awards bonus when changing lanes in signaled direction', () => {
+  const state = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
+  assert.equal(state.playerLaneIndex, 1);
+
+  stepSimulation(state, { ...idleInput, leftIndicatorToggled: true }, 0.016, () => 0.9);
+  assert.equal(state.indicatorSide, 'left');
+
+  // Steer left across lane boundary into lane 0
+  for (let i = 0; i < 25; i++) {
+    stepSimulation(state, { ...idleInput, left: true }, 0.05, () => 0.9);
+  }
+  assert.equal(state.playerLaneIndex, 0);
+  assert.equal(state.indicatorBonusesCount, 1);
+});
+
+test('ambulance give-way awards bonus when player clears its lane', () => {
+  const state = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
+  const m = state.mission;
+  const lane1X = getLaneCenterOffset(1, m.playerLanes, m.oncomingLanes, state.laneWidth);
+  const lane0X = getLaneCenterOffset(0, m.playerLanes, m.oncomingLanes, state.laneWidth);
+
+  state.playerX = lane0X;
+  state.playerLaneIndex = 0;
+  state.entities.push({
+    id: 88,
+    kind: 'ambulance',
+    x: lane1X,
+    y: PLAYER_SCREEN_Y - 30,
+    width: 38,
+    height: 76,
+    lane: 1,
+    isOncomingSide: false,
+    speedKmh: 75,
+    baseSpeedKmh: 75,
+    vx: 0,
+    wobblePhase: 0,
+    alertedByHorn: false,
+    passedAwarded: true,
+    hitTriggered: false,
+    giveWayAwarded: false,
+    indicatorSide: null,
+    color: '#F8FAFC',
   });
 
   stepSimulation(state, idleInput, 0.016, () => 0.9);
-  assert.ok(state.pendingAwareness !== null);
-  assert.equal(state.pendingAwareness?.category, 'signal');
-  assert.equal(state.safetyScore, 85);
+  assert.equal(state.ambulanceBonusesCount, 1);
 });
 
-test('report card awards 5-star badge when all tasks complete with high score', () => {
-  const state = createSimulationState(getCarById('desi-hatch'), getLocationById('kolkata'));
-  state.distanceKm = state.location.targetDistanceKm;
-  state.hornAlertsCount = 3;
-  stepSimulation(state, idleInput, 0.016, () => 0.9);
+test('mission unlock requires finishing before timer ends with >= 80% Safety Score', () => {
+  const passState = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
+  passState.distanceKm = passState.mission.targetDistanceKm;
+  passState.safetyScore = 84;
+  stepSimulation(passState, idleInput, 0.016, () => 0.9);
+  const passReport = buildReportCard(passState, 1);
+  assert.equal(passReport.missionPassed, true);
+  assert.equal(passReport.nextMissionUnlocked, true);
+  assert.equal(passReport.unlockedMissionNumber, 2);
 
-  assert.equal(state.finished, true);
-  assert.equal(state.finishReason, 'completed');
-
-  const report = buildReportCard(state);
-  assert.equal(report.stars, 5);
-  assert.equal(report.fiveStarBadge, true);
-  assert.equal(report.tasksCompleted, 3);
+  const lowScoreState = createSimulationState(getCarById('desi-hatch'), getMissionById('mission-1'));
+  lowScoreState.distanceKm = lowScoreState.mission.targetDistanceKm;
+  lowScoreState.safetyScore = 72;
+  stepSimulation(lowScoreState, idleInput, 0.016, () => 0.9);
+  const lowReport = buildReportCard(lowScoreState, 1);
+  assert.equal(lowReport.missionPassed, false);
+  assert.equal(lowReport.nextMissionUnlocked, false);
 });
