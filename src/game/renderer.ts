@@ -375,7 +375,11 @@ export class RoadCanvasRenderer {
 
     if (zone.kind === 'signal') {
       const stopLineY = zone.y + zone.height * 0.65;
-      // Zebra crossing across player carriageway
+      const oncomingStopLineY = zone.y + zone.height * 0.22;
+      const oncomingStartX = leftX + playerCarriagewayW + state.dividerWidth;
+      const oncomingW = state.mission.oncomingLanes * state.laneWidth;
+
+      // Zebra crossing & stop line on player side
       ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
       for (let x = leftX + 10; x < leftX + playerCarriagewayW - 14; x += 26) {
         ctx.fillRect(x, stopLineY - 36, 13, 30);
@@ -383,25 +387,38 @@ export class RoadCanvasRenderer {
       ctx.fillStyle = '#F8FAFC';
       ctx.fillRect(leftX + 4, stopLineY, playerCarriagewayW - 6, 5);
 
-      // Signal pole on central divider / left edge
-      const poleX = leftX - 30;
-      const boxY = stopLineY - 56;
-      ctx.fillStyle = '#0F172A';
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 2;
-      ctx.fillRect(poleX, boxY, 22, 54);
-      ctx.strokeRect(poleX, boxY, 22, 54);
+      // Zebra crossing & stop line on oncoming side
+      if (oncomingW > 0) {
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+        for (let x = oncomingStartX + 10; x < oncomingStartX + oncomingW - 14; x += 26) {
+          ctx.fillRect(x, oncomingStopLineY + 6, 13, 28);
+        }
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillRect(oncomingStartX + 2, oncomingStopLineY, oncomingW - 6, 4);
+      }
 
+      // Signal poles on left & right roadsides
+      const polePositions = [
+        { x: leftX - 30, y: stopLineY - 56 },
+        { x: leftX + state.roadWidth + 8, y: oncomingStopLineY - 6 },
+      ];
       const lights: Array<{ color: string; active: boolean; dy: number }> = [
         { color: '#EF4444', active: zone.signalState === 'red', dy: 10 },
         { color: '#FACC15', active: zone.signalState === 'yellow', dy: 27 },
         { color: '#22C55E', active: zone.signalState === 'green', dy: 44 },
       ];
-      for (const l of lights) {
-        ctx.fillStyle = l.active ? l.color : 'rgba(255,255,255,0.12)';
-        ctx.beginPath();
-        ctx.arc(poleX + 11, boxY + l.dy, 6, 0, Math.PI * 2);
-        ctx.fill();
+      for (const pos of polePositions) {
+        ctx.fillStyle = '#0F172A';
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 2;
+        ctx.fillRect(pos.x, pos.y, 22, 54);
+        ctx.strokeRect(pos.x, pos.y, 22, 54);
+        for (const l of lights) {
+          ctx.fillStyle = l.active ? l.color : 'rgba(255,255,255,0.12)';
+          ctx.beginPath();
+          ctx.arc(pos.x + 11, pos.y + l.dy, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
       return;
     }
@@ -568,7 +585,7 @@ export class RoadCanvasRenderer {
       return;
     }
 
-    const isOncoming = entity.speedKmh < 0;
+    const isOncoming = entity.isOncomingSide || entity.kind === 'wrong_side_bike';
     if (isOncoming) {
       ctx.rotate(Math.PI);
     }
@@ -637,14 +654,14 @@ export class RoadCanvasRenderer {
       ctx.fill();
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(-w / 2 + 5, -h / 2 + 5, w - 10, 6);
-    } else if (entity.kind === 'wrong_side_bike') {
+    } else if (entity.kind === 'traffic_bike' || entity.kind === 'wrong_side_bike') {
       ctx.fillStyle = '#1E293B';
       this.roundRect(ctx, -5, -h / 2, 10, h, 4);
       ctx.fill();
-      ctx.fillStyle = '#EF4444';
+      ctx.fillStyle = entity.kind === 'wrong_side_bike' ? '#EF4444' : entity.color;
       this.roundRect(ctx, -7, -6, 14, 14, 4);
       ctx.fill();
-      ctx.fillStyle = '#F8FAFC';
+      ctx.fillStyle = entity.kind === 'wrong_side_bike' ? '#F8FAFC' : '#E2E8F0';
       ctx.beginPath();
       ctx.arc(0, 2, 6, 0, Math.PI * 2);
       ctx.fill();
@@ -665,14 +682,25 @@ export class RoadCanvasRenderer {
     }
 
     // Headlights & brake lights
+    const isBike = entity.kind === 'traffic_bike' || entity.kind === 'wrong_side_bike';
     ctx.fillStyle = isOncoming ? '#FEF08A' : '#F8FAFC';
-    ctx.fillRect(-w / 2 + 4, -h / 2, 6, 3);
-    ctx.fillRect(w / 2 - 10, -h / 2, 6, 3);
+    if (isBike) {
+      ctx.fillRect(-3, -h / 2, 6, 3);
+    } else {
+      ctx.fillRect(-w / 2 + 4, -h / 2, 6, 3);
+      ctx.fillRect(w / 2 - 10, -h / 2, 6, 3);
+    }
 
-    const npcBraking = !isOncoming && entity.speedKmh < entity.baseSpeedKmh - 4;
+    const npcBraking =
+      entity.kind !== 'wrong_side_bike' &&
+      Math.abs(entity.speedKmh) < Math.abs(entity.baseSpeedKmh) - 4;
     ctx.fillStyle = npcBraking ? '#FF1E1E' : '#991B1B';
-    ctx.fillRect(-w / 2 + 4, h / 2 - 3, 6, 3);
-    ctx.fillRect(w / 2 - 10, h / 2 - 3, 6, 3);
+    if (isBike) {
+      ctx.fillRect(-3, h / 2 - 3, 6, 3);
+    } else {
+      ctx.fillRect(-w / 2 + 4, h / 2 - 3, 6, 3);
+      ctx.fillRect(w / 2 - 10, h / 2 - 3, 6, 3);
+    }
 
     // Warning tags
     if (entity.kind === 'wrong_side_bike') {

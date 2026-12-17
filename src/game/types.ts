@@ -83,6 +83,7 @@ export type HazardKind =
   | 'traffic_taxi'
   | 'traffic_truck'
   | 'traffic_auto'
+  | 'traffic_bike'
   | 'ambulance'
   | 'wrong_side_bike'
   | 'drunk_pedestrian'
@@ -234,6 +235,7 @@ export interface SimulationState {
   skidMarks: SkidMark[];
   nextId: number;
   spawnCooldown: number;
+  oncomingSpawnCooldown: number;
   zoneCooldown: number;
   hornAlertsCount: number;
   ruleViolationsCount: number;
